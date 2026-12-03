@@ -15,7 +15,7 @@ const entry = (over: Partial<AuditEntry>): AuditEntry => ({
   ...over,
 })
 
-const config = (action = "shell", effect: "allow" | "ask" = "allow", over: Partial<AuditEntry> = {}) =>
+const config = (action = "shell", effect: "allow" | "ask" | "deny" = "allow", over: Partial<AuditEntry> = {}) =>
   entry({ action, effect, by: "config", ...over })
 const judged = (effect: "allow" | "ask" | "deny", latency: number, over: Partial<AuditEntry> = {}) =>
   entry({ effect, by: "judge", judge: "m", latency, ...over })
@@ -68,9 +68,9 @@ describe("stats", () => {
 
   test("breaks requests down by action, most frequent first", () => {
     expect(stats.byAction).toEqual([
-      { action: "shell", seen: 11, config: 2, judged: 9, asked: 6 },
-      { action: "edit", seen: 1, config: 1, judged: 0, asked: 0 },
-      { action: "read", seen: 1, config: 1, judged: 0, asked: 0 },
+      { action: "shell", seen: 11, config: 2, sandbox: 0, judged: 9, asked: 6, denied: 1 },
+      { action: "edit", seen: 1, config: 1, sandbox: 0, judged: 0, asked: 0, denied: 0 },
+      { action: "read", seen: 1, config: 1, sandbox: 0, judged: 0, asked: 0, denied: 0 },
     ])
   })
 
@@ -96,6 +96,41 @@ describe("stats", () => {
     expect(turnedBack.judged).toBe(3)
   })
 
+  describe("what a version without prompts writes", () => {
+    const now = [
+      config("shell", "allow"),
+      config("shell", "deny", { resources: ["git commit -m x"] }),
+      entry({ action: "read", effect: "deny", by: "sandbox", resources: ["/x/auth.json"] }),
+      judged("allow", 100),
+      judged("deny", 200),
+      plugin("deny_limit", { effect: "deny", judge: "m", latency: 300 }),
+      plugin("too_long", { effect: "deny" }),
+      plugin("error", { effect: "deny", judge: "m", latency: 400, error: "HTTP 401" }),
+      plugin("unavailable", { effect: "deny", judge: "m", latency: 500, error: "judge HTTP 503" }),
+      plugin("unparsed", { effect: "deny" }),
+    ]
+    const stats = summarize(now)
+
+    test("the sandbox's refusals are counted apart from your config and the judge, and every request ends handled", () => {
+      expect(stats).toMatchObject({ seen: 10, config: 2, sandbox: 1, judged: 7, prompted: 0, handled: 10 })
+    })
+
+    test("a turn-back for the deny limit or length is a deny, while a judge that failed is counted under its reason", () => {
+      expect(stats.outcomes).toMatchObject({ allow: 1, deny: 3, too_long: 0, deny_limit: 0, error: 1, unavailable: 1, unparsed: 1, ask: 0 })
+    })
+
+    test("denies are counted per action, whoever decided", () => {
+      expect(stats.byAction).toEqual([
+        { action: "shell", seen: 9, config: 2, sandbox: 0, judged: 7, asked: 0, denied: 7 },
+        { action: "read", seen: 1, config: 0, sandbox: 1, judged: 0, asked: 0, denied: 1 },
+      ])
+    })
+
+    test("the judge table shows failures, outages included, and no prompts", () => {
+      expect(table(formatJudges(byJudge(now)))[0]).toMatchObject({ label: "m", JUDGED: "5", PROMPTED: "0.0%", FAILED: "40.0%" })
+    })
+  })
+
   test("computes latency percentiles over entries that have one", () => {
     expect(stats.latency).toEqual({ p50: 400, p95: 900 })
   })
@@ -104,9 +139,9 @@ describe("stats", () => {
     test("actions beyond the limit fold into others, and the total covers every action", () => {
       const out = table(formatActions(stats.byAction, 1))
       expect(out.map((row) => row.label)).toEqual(["shell", "others (2)", "TOTAL"])
-      expect(out[0]).toMatchObject({ REQUESTS: "11", CONFIG: "18.2%", JUDGED: "81.8%", PROMPTED: "54.5%" })
-      expect(out[1]).toMatchObject({ REQUESTS: "2", CONFIG: "100.0%", JUDGED: "0.0%", PROMPTED: "0.0%" })
-      expect(out[2]).toMatchObject({ REQUESTS: "13", CONFIG: "30.8%(4)", JUDGED: "69.2%(9)", PROMPTED: "46.2%(6)" })
+      expect(out[0]).toMatchObject({ REQUESTS: "11", CONFIG: "18.2%", SANDBOX: "0.0%", JUDGED: "81.8%", PROMPTED: "54.5%", DENIED: "9.1%" })
+      expect(out[1]).toMatchObject({ REQUESTS: "2", CONFIG: "100.0%", SANDBOX: "0.0%", JUDGED: "0.0%", PROMPTED: "0.0%", DENIED: "0.0%" })
+      expect(out[2]).toMatchObject({ REQUESTS: "13", CONFIG: "30.8%(4)", SANDBOX: "0.0%(0)", JUDGED: "69.2%(9)", PROMPTED: "46.2%(6)", DENIED: "7.7%(1)" })
     })
   })
 })
@@ -201,10 +236,6 @@ describe("top", () => {
       { label: "edit c", count: 1 },
       { label: "python big.py", count: 1 },
     ])
-  })
-
-  test("lists denies", () => {
-    expect(top(entries, "deny")).toEqual([{ label: "rm -rf ~", count: 1 }])
   })
 
   test("groups errors by message and includes unconfigured", () => {

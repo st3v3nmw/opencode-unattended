@@ -25,10 +25,7 @@ function render(input: unknown): string {
   return JSON.stringify(input) ?? ""
 }
 
-/**
- * The agent's last `count` finished tool calls, oldest first, from the messages of a session. Calls still running are left
- * out, and so is `exceptID`, the call being judged. A call that was turned back is `rejected`. Tool outputs are never read.
- */
+/** The agent's last `count` finished tool calls, oldest first, without `exceptID`. Tool outputs are never read. */
 export function recentToolCalls(messages: readonly unknown[], exceptID: string | undefined, count: number, maxChars: number): RecentCall[] {
   if (count <= 0) return []
   const calls: RecentCall[] = []

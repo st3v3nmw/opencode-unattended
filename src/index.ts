@@ -8,6 +8,7 @@ import { lastUserMessages, recentToolCalls } from "./judge/context.ts"
 import { MAX_TRACKED, RECENT_TOOL_CALLS, RECENT_TOOL_CALL_CHARS, USER_MESSAGES, USER_MESSAGE_CHARS } from "./judge/limits.ts"
 
 import { parseOptions, type Settings } from "./options.ts"
+import { startSandbox } from "./sandbox/setup.ts"
 import { SUGGEST_SKILL } from "./suggest/skill.ts"
 import { suggestTool } from "./suggest/tool.ts"
 
@@ -22,26 +23,37 @@ export default Plugin.define({
     } catch (error) {
       throw new Error(`opencode-unattended: ${error instanceof Error ? error.message : String(error)}`)
     }
-    const { escalateAfter, dataDir, auditLog } = settings
+    const { stopAfter, dataDir, auditLog } = settings
 
+    let sandboxed = false
     let audit: ((entry: ApproverEntry) => void) | undefined
     if (auditLog.enabled) {
       prune(dataDir)
       const write = createWriter(dataDir)
-      audit = (entry) => write({ ...entry, directory: ctx.location.directory })
+      audit = (entry) => write({ ...entry, directory: ctx.location.directory, ...(sandboxed && entry.action === "shell" && entry.effect === "allow" ? { sandboxed: true } : {}) })
     }
 
-    const approver = createApprover({ judge, audit, escalateAfter })
+    const sandbox = settings.sandbox.enabled
+      ? await startSandbox(ctx as never, settings, {
+          refused: (tool, hit, sessionID) =>
+            audit?.({ time: Date.now(), sessionID, action: tool, resources: [hit], effect: "deny", by: "sandbox" }),
+        })
+      : undefined
+    sandboxed = sandbox?.active ?? false
+
+    const approver = createApprover({ judge, audit, stopAfter })
 
     const lines = new Map<string, string>()
-    const asked = new Map<string, { sessionID: string; request: Request }>()
+    /** Calls the evaluate hook has seen, so a denial it made isn't counted again as your config's. */
+    const evaluated = new Map<string, true>()
     const remember = <T>(map: Map<string, T>, id: string, value: T) => {
       map.set(id, value)
       if (map.size > MAX_TRACKED) map.delete(map.keys().next().value!)
     }
     const registrations: { dispose: () => Promise<void> }[] = [
+      ...(sandbox?.registrations ?? []),
       await ctx.permission.hook("evaluate", async (event) => {
-        if (event.effect === "deny") return
+        if (event.source) remember(evaluated, `${event.source.id} ${event.action}`, true)
         if (event.effect !== "ask") {
           audit?.({
             time: Date.now(),
@@ -62,19 +74,17 @@ export default Plugin.define({
           () => ({ messages: [], recent: [] }),
         )
         const review = await approver.review(event.sessionID, { action: event.action, resources: event.resources, line }, context)
-        if (review.decision === "ask" && event.source) {
-          remember(asked, event.source.id, { sessionID: event.sessionID, request: { action: event.action, resources: event.resources, line } })
-        }
-        if (review.decision === "ask" && !review.message) return
         event.effect = review.decision
         if (review.message) event.message = review.message
       }),
+      // OpenCode does not run the evaluate hook for a request your rules deny, but it does report the failed call.
+      await ctx.tool.hook("execute.after", (event) => {
+        if (event.status !== "error") return
+        const blocked = blockedBy(event.error)
+        if (!blocked || evaluated.has(`${event.id} ${blocked.permission}`)) return
+        audit?.({ time: Date.now(), sessionID: event.sessionID, action: blocked.permission, resources: blocked.resources, effect: "deny", by: "config" })
+      }),
       await ctx.tool.hook("execute.before", (event) => {
-        const approved = asked.get(event.id)
-        if (approved) {
-          asked.delete(event.id)
-          approver.forget(approved.sessionID, approved.request)
-        }
         const command = (event.input as { command?: unknown } | null)?.command
         if (event.tool !== "shell" || typeof command !== "string") return
         remember(lines, event.id, command)
@@ -97,3 +107,15 @@ export default Plugin.define({
     }
   },
 })
+
+export interface Blocked {
+  permission: string
+  resources: string[]
+}
+
+export function blockedBy(error: unknown): Blocked | undefined {
+  const inner = (error as { error?: unknown } | null)?.error as { _tag?: unknown; permission?: unknown; resources?: unknown } | null | undefined
+  if (inner?._tag !== "Permission.BlockedError" || typeof inner.permission !== "string") return undefined
+  const resources = Array.isArray(inner.resources) ? inner.resources.filter((r): r is string => typeof r === "string") : []
+  return { permission: inner.permission, resources }
+}

@@ -5,7 +5,6 @@ import { registerJudge, type Judge, type JudgeOptions } from "./judge.ts"
 type Modality = "completion" | "decision"
 type Factory = (options: JudgeOptions) => Judge
 
-/** `completion` is a model that writes its answer, `decision` one that scores yes/no questions. */
 const FACTORIES: Record<Modality, Factory> = {
   completion: (options) => createCompletionJudge(judgeConfig(options)),
   decision: (options) => {
@@ -15,10 +14,7 @@ const FACTORIES: Record<Modality, Factory> = {
   },
 }
 
-/**
- * A provider is a name for where the judge runs. For each modality it offers, it supplies the default `baseURL`, and
- * the config's `modality` picks one (`completion` if absent).
- */
+/** A provider names where the judge runs and gives the default `baseURL` for each modality it offers. */
 function provider(name: string, offers: Partial<Record<Modality, string | null>>) {
   registerJudge(name, ({ modality = "completion", ...options }: JudgeOptions) => {
     if (typeof modality !== "string" || !(modality in offers)) {

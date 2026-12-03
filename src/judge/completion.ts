@@ -6,7 +6,7 @@ import {
   type Judgement,
   type Usage,
 } from "./judge.ts"
-import { DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT_MS } from "./limits.ts"
+import { ATTEMPT_TIMEOUT_MS, DEFAULT_MAX_TOKENS } from "./limits.ts"
 import { SYSTEM_PROMPT, renderRequest } from "./prompt.ts"
 import { VERDICTS, isVerdict } from "./judge.ts"
 
@@ -14,7 +14,6 @@ export const DEFAULT_CACHE_TTL = "1h"
 
 export interface PromptCache {
   enabled: boolean
-  /** A duration such as `5m` or `1h`, sent as is. The provider decides which values it accepts. */
   ttl: string
 }
 
@@ -22,8 +21,9 @@ export interface CompletionOptions {
   model: string
   baseURL: string
   timeoutMs: number
+  retryForMs?: number
   maxTokens: number
-  /** Marks the system prompt cacheable and pins routing, so a provider that supports it can reuse the prompt between calls. */
+  /** Marks the system prompt cacheable and pins routing so a provider can reuse it between calls. */
   promptCache: PromptCache
   fetch: typeof fetch
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>
@@ -33,7 +33,7 @@ export interface CompletionOptions {
 
 const CONFIG_KEYS = ["model", "baseURL"] as const
 type ConfigKey = (typeof CONFIG_KEYS)[number]
-type JudgeConfig = Pick<CompletionOptions, ConfigKey> & Partial<Pick<CompletionOptions, "timeoutMs" | "promptCache">>
+type JudgeConfig = Pick<CompletionOptions, ConfigKey> & Partial<Pick<CompletionOptions, "promptCache">>
 
 /** One id for every call, so OpenRouter keeps routing them to the provider whose cache is warm. */
 export const CACHE_SESSION_ID = "opencode-unattended"
@@ -104,11 +104,7 @@ function promptCacheConfig(value: unknown): PromptCache {
   return { enabled, ttl: ttl.trim() }
 }
 
-/**
- * Validates the `judge` options from config: `model` and `baseURL` are required, `timeout` (a duration like `15s`) and
- * `promptCache` (`{ enabled, ttl }`) are optional, anything else is ignored. The key is not an option: it is always read
- * from OPENCODE_UNATTENDED_API_KEY.
- */
+/** Validates the `judge` options: `model` and `baseURL` are required. The key is always read from OPENCODE_UNATTENDED_API_KEY. */
 export function judgeConfig(options: JudgeOptions): JudgeConfig {
   const missing = CONFIG_KEYS.filter((key) => options[key] === undefined)
   if (missing.length > 0) throw new Error(`missing required options: ${missing.map((key) => `judge.${key}`).join(", ")}`)
@@ -119,13 +115,6 @@ export function judgeConfig(options: JudgeOptions): JudgeConfig {
     if (typeof value !== "string" || !value.trim()) throw new Error(`judge.${key} must be a non-empty string`)
     config[key] = value.trim()
   }
-  // TODO: remove this check once configs have moved from timeoutMs to timeout.
-  if (options.timeoutMs !== undefined) throw new Error('judge.timeoutMs is now judge.timeout, a duration like "15s"')
-  if (options.timeout !== undefined) {
-    const ms = typeof options.timeout === "string" ? parseDuration(options.timeout) : undefined
-    if (!ms) throw new Error('judge.timeout must be a duration like "15s" or "1m"')
-    config.timeoutMs = ms
-  }
   if (options.promptCache !== undefined) config.promptCache = promptCacheConfig(options.promptCache)
   return config
 }
@@ -133,7 +122,7 @@ export function judgeConfig(options: JudgeOptions): JudgeConfig {
 export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey> & Partial<CompletionOptions>): Judge {
   const env = partial.env ?? process.env
   const options: CompletionOptions = {
-    timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMs: ATTEMPT_TIMEOUT_MS,
     maxTokens: DEFAULT_MAX_TOKENS,
     promptCache: { enabled: false, ttl: DEFAULT_CACHE_TTL },
     fetch: globalThis.fetch,
@@ -170,6 +159,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
         headers: { "content-type": "application/json", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
         body: payload,
         timeoutMs: options.timeoutMs,
+        retryForMs: options.retryForMs,
         signal,
         fetch: options.fetch,
         sleep: options.sleep,

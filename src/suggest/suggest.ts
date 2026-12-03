@@ -69,9 +69,7 @@ interface Stat {
   blocked: boolean
   sessions: Set<string>
   examples: Set<string>
-  /** The longest run of leading words all of this prefix's allowed uses share. */
   common?: string[]
-  /** Whether every allowed use had exactly the same words. */
   uniform: boolean
 }
 
@@ -115,7 +113,6 @@ const option = (rule: string, s: Stat): Option => ({
   historyRuns: 0,
   blocked: false,
 })
-/** The command words before the first flag, which is how wide a rule for a tool without subcommands can be. */
 function wideRule(rule: string): string | undefined {
   const words = rule.split(" ")
   if (MULTIPLEXERS.has(words[0]!)) return undefined
@@ -123,18 +120,7 @@ function wideRule(rule: string): string | undefined {
   return at > 0 ? words.slice(0, at).join(" ") : undefined
 }
 
-/**
- * Proposes shell allow rules from what the judge has already allowed. A rule for a tool without subcommands stops at
- * the first flag (`du *`), since flags vary in order and number between runs, unless that is ruled out, in which case
- * the literal form with the flags observed (`du -sh *`) is proposed. For tools with subcommands the rule is the longest
- * prefix all allowed uses share, and must be exactly what was observed, because their flags pick what the command
- * does. A request lists every command in a chain, including ones the config already allows, so `rules` (the config's
- * shell rules, in order) filters those out and leaves the commands that reached the judge. A rule is proposed only if
- * the judge never asked or denied a request containing its prefix, no use of it (in the audit log or the history)
- * carried a redirect, substitution, traversal or truncated text, it was allowed at least `minUses` times, and no
- * specific ask or deny rule overlaps it. A shorter rule covers a longer one. History only adds counts and can only
- * veto.
- */
+/** Proposes shell allow rules from what the judge allowed. A tool without subcommands stops at the first flag (`du *`) unless that is ruled out, then the observed form is proposed. With subcommands, the rule is the longest shared prefix and must be exactly what was observed. Only if the judge never asked or denied it, no use was risky, it was allowed at least `minUses` times, and no ask or deny rule overlaps it. History only adds counts and can only veto. */
 export function suggest(
   entries: readonly AuditEntry[],
   history: readonly string[],
@@ -231,11 +217,8 @@ export function suggest(
 }
 
 export interface Scope {
-  /** Requests the judge reviewed for each action. */
   reviewed: Readonly<Record<string, number>>
-  /** Sessions in which the judge reviewed at least one request, for each action. */
   sessions: Readonly<Record<string, number>>
-  /** Shell names left out because they are not on PATH and not a shell builtin. */
   skipped?: readonly string[]
 }
 

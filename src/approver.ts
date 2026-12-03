@@ -1,19 +1,17 @@
 import type { ApproverEntry, Effect, Reason } from "./audit/audit.ts"
 import { JudgeNotConfigured, JudgeUnavailable, scoreNote, type Judge, type JudgeContext, type Judgement, type Request } from "./judge/judge.ts"
-import { BREAKER_COOLDOWN_MS, MAX_TOOL_CALL_CHARS, MAX_TRACKED, SNIPPET_CHARS } from "./judge/limits.ts"
+import { MAX_TOOL_CALL_CHARS, MAX_TRACKED, SNIPPET_CHARS } from "./judge/limits.ts"
 
+/** Every request is allowed or denied. A denial always carries a message, because the agent is the only one to read it. */
 export interface Review {
-  decision: Effect
+  decision: "allow" | "deny"
   message?: string
 }
 
 export interface ApproverOptions {
   judge: Judge
   audit?: (entry: ApproverEntry) => void
-  /** After this many requests in a row turned back to the agent, the next one goes to the user. */
-  escalateAfter?: number
-  /** How long requests skip a judge that just failed and go to the user instead. */
-  cooldownMs?: number
+  stopAfter?: number
   now?: () => number
 }
 
@@ -23,7 +21,6 @@ export const TOO_LONG = "Split the work into smaller steps, or write the code to
 const hasDetail = (resources: readonly string[]) => resources.some((r) => r.trim() !== "" && r.trim() !== "*")
 
 interface Refusal {
-  /** What the agent is told. */
   message: string
   /** A short reason for the user, if they end up seeing a request that was turned back. */
   why: string
@@ -35,8 +32,8 @@ interface Cached extends Refusal {
 }
 
 interface Session {
-  /** Requests turned back in a row. An allow resets it, and so does the user seeing a request. */
   consecutiveDenies: number
+  basis?: string
   turnedBack: Map<string, Cached>
 }
 
@@ -45,21 +42,20 @@ const refusalFor = (why: string): Refusal => ({
   message: `${why || "This is not something to do unattended."} Do not reach the same effect another way. If it is essential, stop and tell the user what you need and why.`,
 })
 
-/**
- * A judge that is not allowing something turns it back to the agent with a reason, and the agent reworks. The user sees a
- * request only when the plugin cannot decide, or when the agent keeps being turned back. The agent is never told about the
- * limits or the cache: a repeated request gets the same words as the first.
- */
-export function createApprover({
-  judge,
-  audit,
-  escalateAfter = 5,
-  cooldownMs = BREAKER_COOLDOWN_MS,
-  now = Date.now,
-}: ApproverOptions) {
+const STOP = "Stop now. Tell the user in chat what you are trying to do and why, and wait for their reply."
+
+const unreviewable = (noun: string) =>
+  `opencode-unattended cannot review this ${noun} because it says nothing about what it does. The user has to allow it in their permission rules. Carry on with other work, or stop and tell them.`
+
+/** The agent did nothing wrong, so this is not a refusal, and it is told so. */
+const failed = (noun: string, reason: string, retry: boolean) =>
+  `This ${noun} was not reviewed, because the reviewer failed: ${reason}. It is not a refusal. ${
+    retry ? "Try it again later." : "Trying it again will not help until the user fixes this."
+  } Carry on with work that needs no review, or stop and tell the user.`
+
+/** A judge that isn't allowing something turns it back with a reason. Nothing is ever asked of the user: after repeated turn-backs, or when the judge can't be reached, the agent is told to carry on elsewhere or stop and say so in chat. */
+export function createApprover({ judge, audit, stopAfter = 5, now = Date.now }: ApproverOptions) {
   const sessions = new Map<string, Session>()
-  let unavailableUntil = 0
-  let lastFailure = ""
 
   const keyOf = (request: Request) => JSON.stringify([request.action, request.resources, request.line ?? null])
 
@@ -70,11 +66,6 @@ export function createApprover({
   }
 
   return {
-    /** The user approved this request when it was put to them, so the agent repeating it is not turned back again. */
-    forget(sessionID: string, request: Request) {
-      sessions.get(sessionID)?.turnedBack.delete(keyOf(request))
-    },
-
     async review(sessionID: string, request: Request, { messages = [], recent = [] }: Partial<JudgeContext> = {}): Promise<Review> {
       const noun = request.action === "shell" ? "command" : "request"
       const write = (effect: Effect, extra: Partial<ApproverEntry>) =>
@@ -87,29 +78,26 @@ export function createApprover({
           by: "judge",
           ...extra,
         })
-      const plugin = (reason: Reason, extra: Partial<ApproverEntry> = {}) =>
-        write("ask", { by: "plugin", reason, ...extra })
+      const plugin = (reason: Reason, extra: Partial<ApproverEntry> = {}) => write("deny", { by: "plugin", reason, ...extra })
 
       if (!hasDetail(request.resources)) {
         plugin("unparsed")
-        return { decision: "ask" }
+        return { decision: "deny", message: unreviewable(noun) }
       }
 
       const session = sessionOf(sessionID)
+      const basis = messages.at(-1) ?? ""
+      if (session.basis !== basis) {
+        session.basis = basis
+        session.consecutiveDenies = 0
+      }
 
-      /**
-       * Hands a refusal back to the agent, unless the agent has been refused enough that the user should see this one.
-       * `info` says which judge was consulted, and goes in whichever entry is written; `entry` is only for the refusal.
-       */
+      /** Hands a refusal back to the agent, telling it to stop and ask after `stopAfter` in a row. `info` goes in whichever entry is written. */
       const turnBack = (refusal: Refusal, info: Partial<ApproverEntry>, entry: Partial<ApproverEntry>): Review => {
         session.consecutiveDenies++
-        if (session.consecutiveDenies >= escalateAfter) {
-          session.consecutiveDenies = 0
+        if (session.consecutiveDenies >= stopAfter) {
           plugin("deny_limit", { ...info, ...(refusal.why ? { why: refusal.why } : {}) })
-          return {
-            decision: "ask",
-            message: `opencode-unattended turned back recent requests, and is asking you about this one.${refusal.why ? ` ${refusal.why}` : ""}`,
-          }
+          return { decision: "deny", message: `${refusal.why || "This is not something to do unattended."} ${STOP}` }
         }
         write("deny", { ...info, ...entry })
         return { decision: "deny", message: refusal.message }
@@ -122,15 +110,9 @@ export function createApprover({
       }
 
       const key = keyOf(request)
-      const basis = messages.at(-1) ?? ""
       const earlier = session.turnedBack.get(key)
       if (earlier && earlier.basis === basis) return turnBack(earlier, {}, entryFor(earlier))
       session.turnedBack.delete(key)
-
-      if (now() < unavailableUntil) {
-        plugin("unavailable")
-        return { decision: "ask", message: `opencode-unattended is not reviewing this ${noun} because its reviewer is unavailable (${lastFailure}), so it is asking you.` }
-      }
 
       const started = now()
       const consulted = { judge: judge.id, ...(judge.provider ? { provider: judge.provider } : {}) }
@@ -139,15 +121,13 @@ export function createApprover({
         judgement = await judge.decide(request, { recent, messages })
       } catch (error) {
         const reason = (error instanceof Error ? error.message : String(error)).slice(0, SNIPPET_CHARS)
-        if (error instanceof JudgeNotConfigured) plugin("unconfigured")
-        else {
-          if (error instanceof JudgeUnavailable) {
-            unavailableUntil = now() + cooldownMs
-            lastFailure = reason
-          }
-          plugin("error", { ...consulted, latency: now() - started, error: reason })
+        if (error instanceof JudgeNotConfigured) {
+          plugin("unconfigured")
+          return { decision: "deny", message: failed(noun, reason, false) }
         }
-        return { decision: "ask", message: `opencode-unattended could not review this ${noun}, so it is asking you: ${reason}` }
+        const unavailable = error instanceof JudgeUnavailable
+        plugin(unavailable ? "unavailable" : "error", { ...consulted, latency: now() - started, error: reason })
+        return { decision: "deny", message: failed(noun, reason, unavailable) }
       }
       const note = judgement.reason || (judgement.score !== undefined ? scoreNote(judgement.score) : "")
       const info = { ...consulted, latency: now() - started, ...entryFor({ why: note }) }
@@ -160,10 +140,8 @@ export function createApprover({
 
       const refusal = refusalFor(judgement.reason)
       const review = turnBack(refusal, info, entryFor(refusal))
-      if (review.decision === "deny") {
-        session.turnedBack.set(key, { ...refusal, basis })
-        if (session.turnedBack.size > MAX_TRACKED) session.turnedBack.delete(session.turnedBack.keys().next().value!)
-      }
+      session.turnedBack.set(key, { ...refusal, basis })
+      if (session.turnedBack.size > MAX_TRACKED) session.turnedBack.delete(session.turnedBack.keys().next().value!)
       return review
     },
   }

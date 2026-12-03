@@ -1,6 +1,6 @@
 import { API_KEY_ENV, hostOf, post, sleep } from "./http.ts"
 import type { Judge, Judgement, Usage } from "./judge.ts"
-import { DEFAULT_TIMEOUT_MS } from "./limits.ts"
+import { ATTEMPT_TIMEOUT_MS } from "./limits.ts"
 import { INSTRUCTIONS, requestState } from "./prompt.ts"
 
 /** A request is allowed when the model puts its probability of "allow" at or above this. */
@@ -12,6 +12,7 @@ export interface DecisionOptions {
   model: string
   baseURL: string
   timeoutMs: number
+  retryForMs?: number
   fetch: typeof fetch
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   now: () => number
@@ -30,13 +31,10 @@ function usageOf(raw: { input_tokens?: unknown; output_tokens?: unknown; cost?: 
   return { promptTokens, completionTokens, ...(cost !== undefined ? { cost } : {}) }
 }
 
-/**
- * A judge that asks a decision model one yes/no question, with the system prompt as its instructions and the request
- * as its state. The model answers with a probability and no text, so a judgement has a score and no reason.
- */
+/** Asks a decision model one yes/no question. It answers with a probability and no text, so a judgement has a score and no reason. */
 export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "baseURL"> & Partial<DecisionOptions>): Judge {
   const options: DecisionOptions = {
-    timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMs: ATTEMPT_TIMEOUT_MS,
     fetch: globalThis.fetch,
     sleep,
     now: Date.now,
@@ -58,6 +56,7 @@ export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "ba
           questions: { allow: { type: "noul", instructions: QUESTION } },
         }),
         timeoutMs: options.timeoutMs,
+        retryForMs: options.retryForMs,
         signal,
         fetch: options.fetch,
         sleep: options.sleep,

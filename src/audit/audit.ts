@@ -4,21 +4,12 @@ import { join } from "node:path"
 
 export type Effect = "allow" | "ask" | "deny"
 
-/**
- * Why the plugin decided instead of your opencode config or the judge. `unparsed` means there was nothing to judge,
- * `unavailable` that the judge failed recently and was not tried, `too_long` that the request was over the size limit,
- * and `deny_limit` that the agent had been turned back enough times in a row that you see the next request. Every
- * reason is an `ask` (you were prompted) except `too_long`, which turns the request back to the agent unless the limit
- * was reached. `ask_limit` comes from earlier versions, which counted turn-backs and judge denies apart.
- */
+/** Why the plugin decided instead of your config or the judge. Every one turns the request back to the agent. `ask_limit` and the prompts come from older versions. */
 export type Reason = "unconfigured" | "error" | "unavailable" | "too_long" | "unparsed" | "ask_limit" | "deny_limit"
 
 export const REASONS: readonly Reason[] = ["unconfigured", "error", "unavailable", "too_long", "unparsed", "ask_limit", "deny_limit"]
 
-/**
- * One permission evaluation the plugin saw. `effect` is what happened to the request and `by` says who set it: your
- * opencode config (`config`), the judge model (`judge`), or this plugin (`plugin`, with a `reason`).
- */
+/** One request the plugin saw. `by` says who set `effect`: your config, the judge, this plugin (with a `reason`), or the sandbox. */
 export interface AuditEntry {
   time: number
   sessionID: string
@@ -26,21 +17,18 @@ export interface AuditEntry {
   action: string
   resources: readonly string[]
   effect: Effect
-  by: "config" | "judge" | "plugin"
-  /** The judge's model, when it was consulted. */
+  by: "config" | "judge" | "plugin" | "sandbox"
   judge?: string
-  /** The host of the judge's base URL (`openrouter.ai`, `localhost:11434`), when it was consulted. */
   provider?: string
-  /** Milliseconds the judge took, when it was consulted. */
   latency?: number
   reason?: Reason
-  /** The judge's one-sentence reason, or for a judge that scores, its probability of allow. For a deny with a reason it is what the agent was told. */
+  /** The judge's reason, or its probability of allow when it scores. For a deny it is what the agent was told. */
   why?: string
-  /** The failure message, for `reason: "error"` only. */
   error?: string
+  /** Shell requests only, while the sandbox is running. */
+  sandboxed?: true
 }
 
-/** What the approver knows; the plugin adds where the evaluation happened. */
 export type ApproverEntry = Omit<AuditEntry, "directory">
 
 
@@ -51,7 +39,6 @@ const MAX_RESOURCE_CHARS = 500
 const MAX_WHY_CHARS = 500
 const FILE = /^audit-(\d{4})-(0[1-9]|1[0-2])\.jsonl$/
 
-/** The calendar month (UTC) containing `time`, as `2026-11`. */
 export const monthLabel = (time: number) => {
   const date = new Date(time)
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`
@@ -59,7 +46,6 @@ export const monthLabel = (time: number) => {
 
 export const monthFile = (time: number) => `audit-${monthLabel(time)}.jsonl`
 
-/** First instant (UTC) of the given month, counting months from 1. Months past 12 roll into the next year. */
 const monthStart = (year: number, month: number) => Date.UTC(year, month - 1, 1)
 
 function tildify(text: string): string {
@@ -89,13 +75,10 @@ function stripUrlDetail(text: string): string {
 
 const truncate = (text: string, max: number) => (text.length > max ? text.slice(0, max) + "…" : text)
 
-/**
- * Shortens what the log keeps: home becomes `~`, URLs lose query strings, long commands and reasons are cut. Entries your config
- * decided keep no resources at all, because nothing reads them.
- */
+/** Shortens what the log keeps: home becomes `~`, URLs lose query strings, long text is cut. Allowed requests keep no resources; denied ones do, since they are few. */
 export function sanitize(entry: AuditEntry): AuditEntry {
   const resources =
-    entry.by === "config"
+    entry.by === "config" && entry.effect !== "deny"
       ? []
       : entry.resources.map((r) => truncate(tildify(entry.action === "webfetch" ? stripUrlDetail(r) : r), MAX_RESOURCE_CHARS))
   return { ...entry, directory: tildify(entry.directory), resources, ...(entry.why ? { why: truncate(tildify(entry.why), MAX_WHY_CHARS) } : {}) }
@@ -130,10 +113,7 @@ export function createWriter(dir: string): (entry: AuditEntry) => void {
   }
 }
 
-/**
- * Deletes monthly files whose month ended more than 6 months ago, so entries live for 6 to 7 months. Other files are
- * left alone.
- */
+/** Deletes monthly files whose month ended more than 6 months ago. */
 export function prune(dir: string, now: number = Date.now()): string[] {
   const removed: string[] = []
   let names: string[]
@@ -159,7 +139,6 @@ export interface ReadOptions {
   until?: number
 }
 
-/** Reads every monthly file that can overlap the window, skipping unreadable lines. */
 export function readEntries(dir: string, { since = 0, until = Infinity }: ReadOptions = {}): AuditEntry[] {
   let names: string[]
   try {

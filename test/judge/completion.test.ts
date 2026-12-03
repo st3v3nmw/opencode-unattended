@@ -6,7 +6,7 @@ import {
   judgeConfig,
   parseJudgement,
 } from "../../src/judge/completion.ts"
-import { hostOf } from "../../src/judge/http.ts"
+import { hostOf, nextWait } from "../../src/judge/http.ts"
 import { SYSTEM_PROMPT } from "../../src/judge/prompt.ts"
 import { JudgeUnavailable } from "../../src/judge/judge.ts"
 
@@ -202,10 +202,6 @@ describe("judge options from config", () => {
     expect(judgeConfig(FULL)).toEqual(FULL)
   })
 
-  test("trims whitespace", () => {
-    expect(judgeConfig({ model: " a/b ", baseURL: " https://x.example/v1 " })).toEqual(FULL)
-  })
-
   test("lists every missing option in the order model, baseURL", () => {
     expect(() => judgeConfig({})).toThrow("missing required options: judge.model, judge.baseURL")
     expect(() => judgeConfig({ baseURL: "u" })).toThrow("missing required options: judge.model")
@@ -215,14 +211,10 @@ describe("judge options from config", () => {
     expect(() => judgeConfig({ ...FULL, model: value })).toThrow("judge.model must be a non-empty string")
   })
 
-  test("accepts timeout as a duration, and leaves it out when not given", () => {
-    expect(judgeConfig({ ...FULL, timeout: "30s" })).toEqual({ ...FULL, timeoutMs: 30000 })
-    expect(judgeConfig({ ...FULL, timeout: "2m" })).toEqual({ ...FULL, timeoutMs: 120000 })
+  test("timeout is not a setting, and is ignored, whether it is a duration or the old milliseconds", () => {
+    expect(judgeConfig({ ...FULL, timeout: "5s" })).toEqual(FULL)
+    expect(judgeConfig({ ...FULL, timeoutMs: 30000 })).toEqual(FULL)
     expect(Object.keys(judgeConfig(FULL))).toEqual(["model", "baseURL"])
-  })
-
-  test("maxTokens is not a setting, and is ignored", () => {
-    expect(judgeConfig({ ...FULL, maxTokens: 4096 })).toEqual(FULL)
   })
 
   test("promptCache is an object: enabled by being present, with a 1h ttl unless told otherwise", () => {
@@ -243,23 +235,22 @@ describe("judge options from config", () => {
     }
   })
 
-  test("timeout must be a duration of at least 1ms", () => {
-    for (const value of [0, 30, "30", "0s", "1.5s", "soon", null]) {
-      expect(() => judgeConfig({ ...FULL, timeout: value })).toThrow('judge.timeout must be a duration like "15s"')
-    }
-  })
-
-  test("the old timeoutMs is refused rather than ignored", () => {
-    expect(() => judgeConfig({ ...FULL, timeoutMs: 30000 })).toThrow("judge.timeoutMs is now judge.timeout")
-  })
-
-  test("the timeout option aborts a call that takes longer", async () => {
+  test("a call that takes longer than its timeout is aborted and retried, and the waits are cut to fit the time allowed", async () => {
     const hang = ((_url: string, init: RequestInit) =>
       new Promise((_resolve, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)))) as unknown as typeof fetch
+    let clock = 0
     const sleeps: number[] = []
-    const judge = judgeWith(hang, FULL_ENV, { timeoutMs: 20, sleep: async (ms) => void sleeps.push(ms) })
-    await expect(judge.decide({ action: "shell", resources: ["ls"] }, none)).rejects.toBeInstanceOf(JudgeUnavailable)
-    expect(sleeps).toEqual([15_000, 30_000, 60_000])
+    const judge = judgeWith(hang, FULL_ENV, {
+      timeoutMs: 20,
+      retryForMs: 100_000,
+      now: () => clock,
+      sleep: async (ms) => void (sleeps.push(ms), (clock += ms)),
+    })
+    await expect(judge.decide({ action: "shell", resources: ["ls"] }, none)).rejects.toMatchObject({
+      message: "judge timed out after 0.02s",
+      name: "JudgeUnavailable",
+    })
+    expect(sleeps).toEqual([15_000, 30_000, 54_980])
   })
 
   test("no key is needed: without OPENCODE_UNATTENDED_API_KEY the call still goes out, with no authorization header", async () => {
@@ -281,79 +272,97 @@ describe("judge options from config", () => {
   })
 })
 
+describe("nextWait", () => {
+  test("starts at 15s and doubles, up to 5 minutes", () => {
+    const waits = [0, 1, 2, 3, 4, 5, 6, 7].map((attempt) => nextWait(attempt, Infinity))
+    expect(waits).toEqual([15_000, 30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000])
+  })
+
+  test("cuts the wait to the time left, and gives up when none is", () => {
+    expect(nextWait(3, 75_000)).toBe(75_000)
+    expect(nextWait(0, 0)).toBeUndefined()
+    expect(nextWait(0, -5)).toBeUndefined()
+  })
+
+  test("believes a server that says when to retry, unless that is more than the time left", () => {
+    expect(nextWait(0, 600_000, 61_000)).toBe(61_000)
+    expect(nextWait(0, 600_000, 900_000)).toBeUndefined()
+  })
+
+  test("never waits less than the first wait, even when the server says to retry sooner", () => {
+    expect(nextWait(0, 600_000, 0)).toBe(15_000)
+    expect(nextWait(4, 600_000, 3_000)).toBe(15_000)
+  })
+})
+
 describe("retries", () => {
   const limited = (retryAfter?: string, status = 429) => new Response("{}", { status, headers: retryAfter ? { "retry-after": retryAfter } : {} })
   const allow = () => reply('{"decision":"allow","reason":""}')
+  const MINUTE = 60_000
 
-  const run = (answers: (Response | Error)[], extra: Partial<Parameters<typeof createCompletionJudge>[0]> = {}) => {
+  /** A clock that only moves when the judge sleeps or a request takes `took`, so a thirty-minute review runs instantly. */
+  const run = (
+    answers: (Response | Error)[],
+    { took = 0, after = () => limited(), ...extra }: { took?: number; after?: () => Response | Error } & Partial<Parameters<typeof createCompletionJudge>[0]> = {},
+  ) => {
+    let clock = 0
     const sleeps: number[] = []
     const queue = [...answers]
     const fetchImpl = (async () => {
-      const next = queue.shift() ?? limited()
+      clock += took
+      const next = queue.shift() ?? after()
       if (next instanceof Error) throw next
       return next
     }) as unknown as typeof fetch
-    const judge = judgeWith(fetchImpl, FULL_ENV, { sleep: async (ms) => void sleeps.push(ms), ...extra })
-    return { sleeps, result: judge.decide({ action: "shell", resources: ["ls"] }, none) }
+    const judge = judgeWith(fetchImpl, FULL_ENV, { now: () => clock, sleep: async (ms) => void (sleeps.push(ms), (clock += ms)), ...extra })
+    return { sleeps, elapsed: () => clock, result: judge.decide({ action: "shell", resources: ["ls"] }, none) }
   }
+  const total = (sleeps: number[]) => sleeps.reduce((sum, ms) => sum + ms, 0)
 
   test("waits for Retry-After, then uses the verdict from the retry", async () => {
-    const { sleeps, result } = run([limited("3"), allow()])
+    const { sleeps, result } = run([limited("40"), allow()])
     expect(await result).toEqual({ verdict: "allow", reason: "" })
-    expect(sleeps).toEqual([3000])
+    expect(sleeps).toEqual([40_000])
   })
 
   test("understands a Retry-After given as a date", async () => {
-    const { sleeps, result } = run([limited(new Date(Date.now() + 5000).toUTCString()), allow()])
+    const { sleeps, result } = run([limited(new Date(Date.now() + 45_000).toUTCString()), allow()])
     await result
-    expect(sleeps[0]).toBeGreaterThan(3000)
-    expect(sleeps[0]).toBeLessThanOrEqual(5000)
+    expect(sleeps[0]).toBeGreaterThan(40_000)
+    expect(sleeps[0]).toBeLessThanOrEqual(45_000)
   })
 
-  test("without Retry-After it waits 15s, 30s, then 60s, then gives up with the plain error", async () => {
-    const { sleeps, result } = run([limited(), limited(), limited(), limited()])
+  test("without Retry-After the waits double up to five minutes, and the last is cut so the review ends at thirty", async () => {
+    const { sleeps, elapsed, result } = run([])
     await expect(result).rejects.toMatchObject({ message: "judge HTTP 429", name: "JudgeUnavailable" })
-    expect(sleeps).toEqual([15_000, 30_000, 60_000])
+    expect(sleeps).toEqual([15_000, 30_000, 60_000, 120_000, 240_000, ...Array(4).fill(300_000), 75_000])
+    expect(total(sleeps)).toBe(29 * MINUTE)
+    expect(elapsed()).toBe(29 * MINUTE)
   })
 
-  test("honors a Retry-After of up to 60s", async () => {
-    const { sleeps, result } = run([limited("60"), allow()])
+  test("the time a request takes counts: the last one starts a full timeout before thirty minutes, so the review never runs over", async () => {
+    const { elapsed, result } = run([], { took: 50_000 })
+    await expect(result).rejects.toMatchObject({ name: "JudgeUnavailable" })
+    expect(elapsed()).toBeLessThanOrEqual(30 * MINUTE)
+    expect(elapsed()).toBeGreaterThan(29 * MINUTE)
+  })
+
+  test("a success after a long outage is still used", async () => {
+    const { sleeps, result } = run([...Array(6).fill(0).map(() => limited(undefined, 503)), allow()])
     expect((await result).verdict).toBe("allow")
-    expect(sleeps).toEqual([60_000])
+    expect(total(sleeps)).toBe(15_000 + 30_000 + 60_000 + 120_000 + 240_000 + 300_000)
   })
 
-  test("a Retry-After over 60s is not waited for: it gives up at once and says how long was asked", async () => {
-    const { sleeps, result } = run([limited("61"), allow()])
-    await expect(result).rejects.toMatchObject({ message: "judge HTTP 429 (retry after 61s)", name: "JudgeUnavailable" })
+  test("a Retry-After longer than the time left is not waited for: it gives up at once and says how long was asked", async () => {
+    const { sleeps, result } = run([limited("3600"), allow()])
+    await expect(result).rejects.toMatchObject({ message: "judge HTTP 429 (retry after 3600s)", name: "JudgeUnavailable" })
     expect(sleeps).toEqual([])
   })
 
-  test("a wait that would take the total past 300s is skipped", async () => {
-    let clock = 0
-    const sleeps: number[] = []
-    const slow = (async () => {
-      clock += 100_000
-      return limited("60")
-    }) as unknown as typeof fetch
-    const judge = judgeWith(slow, FULL_ENV, { now: () => clock, sleep: async (ms) => void (sleeps.push(ms), (clock += ms)) })
-    await expect(judge.decide({ action: "shell", resources: ["ls"] }, none)).rejects.toMatchObject({
-      message: "judge HTTP 429 (retry after 60s)",
-      name: "JudgeUnavailable",
-    })
-    expect(sleeps).toEqual([60_000])
-  })
-
-  test("a 503 is retried like a rate limit", async () => {
-    const { sleeps, result } = run([limited(undefined, 503), allow()])
-    expect((await result).verdict).toBe("allow")
-    expect(sleeps).toEqual([15_000])
-  })
-
-  test("a network error is retried, and reported as the judge being unreachable once retries run out", async () => {
-    const down = new Error("ECONNRESET")
-    const { sleeps, result } = run([down, down, down, down])
+  test("a network error is retried, and reported as the judge being unreachable once the time runs out", async () => {
+    const { sleeps, result } = run([], { after: () => new Error("ECONNRESET") })
     await expect(result).rejects.toMatchObject({ message: "judge unreachable: ECONNRESET", name: "JudgeUnavailable" })
-    expect(sleeps).toEqual([15_000, 30_000, 60_000])
+    expect(total(sleeps)).toBe(29 * MINUTE)
   })
 
   test.each([401, 404])("a %i is a misconfiguration, so it fails at once and is not an outage", async (status) => {

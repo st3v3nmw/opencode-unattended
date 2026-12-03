@@ -54,16 +54,19 @@ describe("decision judge", () => {
 
   test("a rejected request is an error, and a struggling service is retried then unavailable", async () => {
     await expect(judgeFor(answering({}, 400).fetch).decide(request, none)).rejects.toThrow("judge HTTP 400")
+    let clock = 0
     const sleeps: number[] = []
     const judge = createDecisionJudge({
       model: "m",
       baseURL: "https://x.example/alpha",
       fetch: (async () => new Response("", { status: 503 })) as unknown as typeof fetch,
-      sleep: async (ms) => void sleeps.push(ms),
+      now: () => clock,
+      sleep: async (ms) => void (sleeps.push(ms), (clock += ms)),
       env: {},
     })
     await expect(judge.decide(request, none)).rejects.toBeInstanceOf(JudgeUnavailable)
-    expect(sleeps).toEqual([15_000, 30_000, 60_000])
+    expect(sleeps.slice(0, 4)).toEqual([15_000, 30_000, 60_000, 120_000])
+    expect(clock).toBe(29 * 60_000)
   })
 
   test("the endpoint is the base URL plus /decisions, however the base is written", () => {

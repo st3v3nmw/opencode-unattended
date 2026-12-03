@@ -30,7 +30,6 @@ export function parseJsonc(text: string): unknown {
   return JSON.parse(out)
 }
 
-/** Every well-formed permission rule, in file order. */
 export function permissionRules(config: unknown): ActionRule[] {
   const list = (config as { permissions?: unknown } | null)?.permissions
   if (!Array.isArray(list)) return []
@@ -42,10 +41,7 @@ export function permissionRules(config: unknown): ActionRule[] {
   return rules
 }
 
-/**
- * The rules that can decide a shell command, in file order: rules for `shell` and for every action, because a
- * pattern like `*.env` applies to both.
- */
+/** The rules that can decide a shell command: those for `shell` and for every action, since a pattern like `*.env` applies to both. */
 export const shellRules = (config: unknown): ShellRule[] => rulesFor(permissionRules(config), "shell")
 
 /** Reads each config in turn. Later files come later in the list, so they win, as the last match does. */

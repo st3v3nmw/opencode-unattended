@@ -51,10 +51,15 @@ describe("sanitize", () => {
     ])
   })
 
-  test("entries your config decided keep no resources", () => {
-    const result = sanitize(entry({ by: "config", resources: ["cat ~/.ssh/id_rsa"] }))
+  test("entries your config allowed keep no resources", () => {
+    const result = sanitize(entry({ by: "config", effect: "allow", resources: ["cat ~/.ssh/id_rsa"] }))
     expect(result.resources).toEqual([])
     expect(result.action).toBe("shell")
+  })
+
+  test("the ones it denied, and the ones the sandbox refused, keep theirs", () => {
+    expect(sanitize(entry({ by: "config", effect: "deny", resources: ["git commit -m x"] })).resources).toEqual(["git commit -m x"])
+    expect(sanitize(entry({ by: "sandbox", effect: "deny", action: "read", resources: ["/x/auth.json"] })).resources).toEqual(["/x/auth.json"])
   })
 
   test("entries the judge or the plugin decided keep theirs", () => {

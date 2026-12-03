@@ -34,5 +34,4 @@ export function matches(pattern: string, text: string): boolean {
 export const lastMatch = (rules: readonly ShellRule[], command: string): ShellRule | undefined =>
   rules.findLast((rule) => matches(rule.resource, command))
 
-/** A rule narrower than the catch-all `*`. */
 export const isSpecific = (rule: ShellRule) => rule.resource.trim() !== "*"

@@ -117,11 +117,8 @@ export interface Score {
   promptTokens: number
   completionTokens: number
   reasoningTokens: number
-  /** Share of prompt tokens read from the server's cache, 0 to 1. */
   cachedShare: number
-  /** Dollars per 1000 calls at this run's mix. Undefined when neither the server nor a price list gave a cost. */
   costPer1000?: number
-  /** `billed` when every cost is what the server reported, otherwise `list price`. */
   costSource?: "billed" | "list price"
 }
 

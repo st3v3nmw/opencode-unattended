@@ -11,7 +11,6 @@ interface SessionRef {
   time: { updated: number }
 }
 
-/** The part of the host's session API this reads. */
 export interface SessionReader {
   list(input: { limit?: number; order?: "asc" | "desc"; cursor?: string }): Promise<{ data: SessionRef[]; cursor: { next?: string | null } }>
   context(input: { sessionID: string }): Promise<readonly unknown[]>
@@ -79,10 +78,7 @@ export interface History {
   error?: string
 }
 
-/**
- * The shell command lines the agent ran since `since`, read straight from opencode's database without writing to it.
- * The schema belongs to opencode, so anything unexpected is reported rather than thrown.
- */
+/** Reads the shell command lines straight from opencode's database without writing to it. Anything unexpected is reported, not thrown. */
 export function readHistory(path: string, since: number): History {
   let db: Database | undefined
   try {

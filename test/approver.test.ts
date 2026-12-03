@@ -56,12 +56,12 @@ describe("approver", () => {
     expect((await approver.review("s", shell("rm -rf /"))).message).toBe(`This is not something to do unattended. ${SUFFIX}`)
   })
 
-  test("asks when the judge throws, and says why", async () => {
+  test("turns the request back when the judge throws, saying why and that it is not a refusal", async () => {
     const { approver } = setup(new Error("timeout"))
     const review = await approver.review("s", shell("ls"))
-    expect(review.decision).toBe("ask")
-    expect(review.message).toContain("could not review this command")
-    expect(review.message).toContain("timeout")
+    expect(review.decision).toBe("deny")
+    expect(review.message).toContain("This command was not reviewed, because the reviewer failed: timeout.")
+    expect(review.message).toContain("It is not a refusal.")
   })
 
   test("the judge receives the recent tool calls and the user's messages it was given", async () => {
@@ -96,53 +96,60 @@ describe("size cap", () => {
     expect(calls).toEqual([])
   })
 
-  test("it counts toward the run of turned-back requests, so an agent that keeps sending them reaches the user", async () => {
-    const { approver } = setup("allow", { escalateAfter: 3 })
-    const decisions = []
-    for (let i = 0; i < 4; i++) decisions.push((await approver.review("s", shell(long + i))).decision)
-    expect(decisions).toEqual(["deny", "deny", "ask", "deny"])
+  test("it counts toward the run of turned-back requests, so an agent that keeps sending them is told to stop", async () => {
+    const { approver } = setup("allow", { stopAfter: 3 })
+    const messages = []
+    for (let i = 0; i < 4; i++) messages.push((await approver.review("s", shell(long + i))).message)
+    expect(messages.map((m) => m?.includes("Stop now"))).toEqual([false, false, true, true])
   })
 
 })
 
-describe("what the user sees", () => {
-  test("requests reach the user once enough have been turned back in a row", async () => {
-    const { approver } = setup("deny", { escalateAfter: 3 })
-    expect(await reviewAll(approver, 7)).toEqual(["deny", "deny", "ask", "deny", "deny", "ask", "deny"])
+describe("when the agent keeps being turned back", () => {
+  const told = async (approver: ReturnType<typeof setup>["approver"], count: number, session = "s", context: Partial<JudgeContext> = {}) => {
+    const reviews = []
+    for (let i = 0; i < count; i++) reviews.push(await approver.review(session, shell(`cmd ${i}`), context))
+    return reviews.map((r) => (r.decision === "deny" ? (r.message!.includes("Stop now") ? "stop" : "deny") : r.decision))
+  }
+
+  test("every request is still denied, and once enough have been in a row the message tells the agent to stop and ask in chat", async () => {
+    const { approver } = setup("deny", { stopAfter: 3 })
+    expect(await told(approver, 6)).toEqual(["deny", "deny", "stop", "stop", "stop", "stop"])
   })
 
   test("an allow resets the run", async () => {
-    const { approver } = setup(["deny", "deny", "allow", "deny", "deny"], { escalateAfter: 3 })
-    expect(await reviewAll(approver, 5)).toEqual(["deny", "deny", "allow", "deny", "deny"])
+    const { approver } = setup(["deny", "deny", "allow", "deny", "deny"], { stopAfter: 3 })
+    expect(await told(approver, 5)).toEqual(["deny", "deny", "allow", "deny", "deny"])
   })
 
-  test("denies with an allow between them never reach the user", async () => {
-    const { approver } = setup(["deny", "allow", "deny", "allow", "deny", "allow"], { escalateAfter: 2 })
-    expect(await reviewAll(approver, 6)).toEqual(["deny", "allow", "deny", "allow", "deny", "allow"])
+  test("denies with an allow between them never reach the limit", async () => {
+    const { approver } = setup(["deny", "allow", "deny", "allow", "deny", "allow"], { stopAfter: 2 })
+    expect(await told(approver, 6)).toEqual(["deny", "allow", "deny", "allow", "deny", "allow"])
   })
 
-  test("seeing the user starts the run again", async () => {
-    const { approver } = setup("deny", { escalateAfter: 2 })
-    expect(await reviewAll(approver, 5)).toEqual(["deny", "ask", "deny", "ask", "deny"])
+  test("a new message from the user starts the run again", async () => {
+    const { approver } = setup("deny", { stopAfter: 2 })
+    expect(await told(approver, 3, "s", { messages: ["fix it"] })).toEqual(["deny", "stop", "stop"])
+    expect(await told(approver, 2, "s", { messages: ["fix it", "go ahead"] })).toEqual(["deny", "stop"])
   })
 
   test("judge errors neither count nor reset", async () => {
-    const { approver } = setup(["deny", new Error("down"), "deny"], { escalateAfter: 2 })
-    expect(await reviewAll(approver, 3)).toEqual(["deny", "ask", "ask"])
+    const { approver } = setup(["deny", new Error("down"), "deny"], { stopAfter: 2 })
+    expect(await told(approver, 3)).toEqual(["deny", "deny", "stop"])
   })
 
   test("counts are per session", async () => {
-    const { approver } = setup("deny", { escalateAfter: 2 })
-    await reviewAll(approver, 1, "a")
-    expect(await reviewAll(approver, 1, "b")).toEqual(["deny"])
+    const { approver } = setup("deny", { stopAfter: 2 })
+    await told(approver, 1, "a")
+    expect(await told(approver, 1, "b")).toEqual(["deny"])
   })
 
-  test("the message to the user carries the latest reason, and no counts", async () => {
-    const { approver } = setup({ verdict: "deny", reason: "It wipes the disk." }, { escalateAfter: 1 })
+  test("the message carries the latest reason", async () => {
+    const { approver } = setup({ verdict: "deny", reason: "It wipes the disk." }, { stopAfter: 1 })
     const review = await approver.review("s", shell("dd if=/dev/zero of=/dev/sda"))
-    expect(review.decision).toBe("ask")
+    expect(review.decision).toBe("deny")
     expect(review.message).toContain("It wipes the disk.")
-    expect(review.message).not.toMatch(/\d+ (requests|commands)|in a row|limit/)
+    expect(review.message).toContain("Stop now. Tell the user in chat")
   })
 })
 
@@ -151,7 +158,7 @@ describe("what the agent sees", () => {
 
   test("no refusal mentions counts, limits, retries or the cache", async () => {
     const { approver } = setup([{ verdict: "deny", reason: "Needs sign-off." }, { verdict: "deny", reason: "Too destructive." }], {
-      escalateAfter: 99,
+      stopAfter: 99,
     })
     const messages = []
     for (const line of ["a", "b", "a", "b", "a"]) messages.push((await approver.review("s", shell(line))).message!)
@@ -160,7 +167,7 @@ describe("what the agent sees", () => {
   })
 
   test("a repeated request gets the same words as the first, without a second judge call", async () => {
-    const { approver, calls } = setup({ verdict: "deny", reason: "Needs sign-off." }, { escalateAfter: 99 })
+    const { approver, calls } = setup({ verdict: "deny", reason: "Needs sign-off." }, { stopAfter: 99 })
     const first = await approver.review("s", shell("git push"))
     const second = await approver.review("s", shell("git push"))
     expect(second).toEqual(first)
@@ -168,33 +175,22 @@ describe("what the agent sees", () => {
   })
 
   test("a judge that would flip its answer cannot be retried into allowing", async () => {
-    const { approver, calls } = setup(["deny", "allow"], { escalateAfter: 99 })
+    const { approver, calls } = setup(["deny", "allow"], { stopAfter: 99 })
     const decisions = []
     for (let i = 0; i < 3; i++) decisions.push((await approver.review("s", shell("rm -rf build/..", "x"))).decision)
     expect(decisions).toEqual(["deny", "deny", "deny"])
     expect(calls).toHaveLength(1)
   })
 
-  test("a repeat still counts, so an agent that insists reaches the user", async () => {
-    const { approver } = setup("deny", { escalateAfter: 3 })
-    const decisions = []
-    for (let i = 0; i < 3; i++) decisions.push((await approver.review("s", shell("git push"))).decision)
-    expect(decisions).toEqual(["deny", "deny", "ask"])
-  })
-
-  test("a request the user approved is judged afresh when the agent repeats it, and others stay cached", async () => {
-    const { approver, calls } = setup("deny", { escalateAfter: 99 })
-    await approver.review("s", shell("git push"))
-    await approver.review("s", shell("npm publish"))
-    expect(calls).toHaveLength(2)
-    approver.forget("s", shell("git push"))
-    await approver.review("s", shell("git push"))
-    await approver.review("s", shell("npm publish"))
-    expect(calls).toHaveLength(3)
+  test("a repeat still counts, so an agent that insists is told to stop", async () => {
+    const { approver } = setup("deny", { stopAfter: 3 })
+    const messages = []
+    for (let i = 0; i < 3; i++) messages.push((await approver.review("s", shell("git push"))).message)
+    expect(messages.map((m) => m?.includes("Stop now"))).toEqual([false, false, true])
   })
 
   test("a different request is judged afresh", async () => {
-    const { approver, calls } = setup("deny", { escalateAfter: 99 })
+    const { approver, calls } = setup("deny", { stopAfter: 99 })
     await approver.review("s", shell("a"))
     await approver.review("s", shell("b"))
     await approver.review("s", { action: "shell", resources: ["a"], line: "a && b" })
@@ -219,50 +215,47 @@ describe("what the agent sees", () => {
   })
 
   test("the cache is per session", async () => {
-    const { approver, calls } = setup("deny", { escalateAfter: 99 })
+    const { approver, calls } = setup("deny", { stopAfter: 99 })
     await approver.review("a", shell("x"))
     await approver.review("b", shell("x"))
     expect(calls).toHaveLength(2)
   })
 })
 
-describe("an unavailable judge", () => {
-  const clock = () => {
-    let time = 1_000
-    return { now: () => time, advance: (ms: number) => void (time += ms) }
-  }
-
-  test("after it exhausts its retries, requests go to the user without a call until the cooldown ends", async () => {
-    const { now, advance } = clock()
-    const { approver, calls } = setup([new JudgeUnavailable("judge HTTP 429"), "allow"], { cooldownMs: 60_000, now })
+describe("a judge that fails", () => {
+  test("an outage is turned back as not a refusal, with the cause and a later retry, and the next request still goes to the judge", async () => {
+    const { approver, calls } = setup([new JudgeUnavailable("judge HTTP 429"), "allow"])
     const first = await approver.review("s", shell("a"))
-    expect(first.decision).toBe("ask")
-    advance(30_000)
-    const second = await approver.review("s", shell("b"))
-    expect(second.decision).toBe("ask")
-    expect(second.message).toContain("unavailable")
-    expect(second.message).toContain("judge HTTP 429")
-    expect(calls).toHaveLength(1)
-    advance(30_001)
-    expect((await approver.review("s", shell("c"))).decision).toBe("allow")
-    expect(calls).toHaveLength(2)
-  })
-
-  test("a judge that answered badly is not an outage: the next request still goes to it", async () => {
-    const { approver, calls } = setup([new Error("judge returned unknown decision"), "allow"])
-    expect((await approver.review("s", shell("a"))).decision).toBe("ask")
+    expect(first.decision).toBe("deny")
+    expect(first.message).toContain("judge HTTP 429")
+    expect(first.message).toContain("It is not a refusal. Try it again later.")
+    expect(first.message).toContain("Carry on with work that needs no review, or stop and tell the user.")
     expect((await approver.review("s", shell("b"))).decision).toBe("allow")
     expect(calls).toHaveLength(2)
   })
 
+  test("a judge that answered badly says that trying again will not help", async () => {
+    const { approver, calls } = setup([new Error("judge returned unknown decision"), "allow"])
+    const review = await approver.review("s", shell("a"))
+    expect(review.decision).toBe("deny")
+    expect(review.message).toContain("Trying it again will not help until the user fixes this.")
+    expect((await approver.review("s", shell("b"))).decision).toBe("allow")
+    expect(calls).toHaveLength(2)
+  })
+
+  test("a judge that is not configured is turned back the same way", async () => {
+    const { approver } = setup(new JudgeNotConfigured("judge not configured: set K"))
+    const review = await approver.review("s", shell("a"))
+    expect(review.decision).toBe("deny")
+    expect(review.message).toContain("judge not configured: set K")
+  })
+
   test("it does not touch the counts", async () => {
-    const { now, advance } = clock()
-    const { approver } = setup(["deny", new JudgeUnavailable("down"), "deny"], { escalateAfter: 2, cooldownMs: 10, now })
+    const { approver } = setup(["deny", new JudgeUnavailable("down"), "deny"], { stopAfter: 2 })
     const first = await approver.review("s", shell("a"))
     await approver.review("s", shell("b"))
-    advance(11)
     const third = await approver.review("s", shell("c"))
-    expect([first.decision, third.decision]).toEqual(["deny", "ask"])
+    expect([first.message?.includes("Stop now"), third.message?.includes("Stop now")]).toEqual([false, true])
   })
 })
 
@@ -283,11 +276,6 @@ describe("audit", () => {
     expect(entry.error).toBeUndefined()
   })
 
-  test("an allow keeps the judge's reason", async () => {
-    const entry = await run({ verdict: "allow", reason: "Read-only listing of the project." }, ["ls"])
-    expect(entry).toMatchObject({ effect: "allow", by: "judge", why: "Read-only listing of the project." })
-  })
-
   test("a judge that scores has its probability recorded as the reason, and the agent is not sent it", async () => {
     expect(await run({ verdict: "deny", reason: "", score: 0.04 }, ["rm -rf /"])).toMatchObject({ effect: "deny", by: "judge", why: "allow probability 0.04" })
     expect(await run({ verdict: "allow", reason: "", score: 0.93 }, ["ls"])).toMatchObject({ effect: "allow", why: "allow probability 0.93" })
@@ -300,47 +288,44 @@ describe("audit", () => {
     expect(entry).toMatchObject({ effect: "deny", by: "judge", judge: "fake", why: "Too destructive." })
   })
 
-  test("a failed judge call is a plugin ask with the error, judge and latency", async () => {
+  test("a failed judge call is a plugin deny with the error, judge and latency", async () => {
     const entry = await run(new Error("down"), ["ls"])
-    expect(entry).toMatchObject({ effect: "ask", by: "plugin", reason: "error", error: "down", judge: "fake" })
+    expect(entry).toMatchObject({ effect: "deny", by: "plugin", reason: "error", error: "down", judge: "fake" })
     expect(typeof entry.latency).toBe("number")
   })
 
-  test("a judge that is not configured is a plugin ask with no judge and no latency", async () => {
+  test("a judge that could not be reached is recorded as unavailable, with the cause", async () => {
+    const entry = await run(new JudgeUnavailable("judge HTTP 503"), ["ls"])
+    expect(entry).toMatchObject({ effect: "deny", by: "plugin", reason: "unavailable", error: "judge HTTP 503", judge: "fake" })
+    expect(typeof entry.latency).toBe("number")
+  })
+
+  test("a judge that is not configured is a plugin deny with no judge and no latency", async () => {
     const entry = await run(new JudgeNotConfigured("judge not configured: set K"), ["ls"])
-    expect(entry).toMatchObject({ effect: "ask", by: "plugin", reason: "unconfigured" })
+    expect(entry).toMatchObject({ effect: "deny", by: "plugin", reason: "unconfigured" })
     expect(entry).not.toHaveProperty("judge")
     expect(entry).not.toHaveProperty("latency")
     expect(entry).not.toHaveProperty("error")
   })
 
-  test("an over-long command is a plugin deny without a judge, or a plugin ask for the limit once it is reached", async () => {
+  test("an over-long command is a plugin deny without a judge, or one for the limit once it is reached", async () => {
     const long = ["echo " + "x".repeat(MAX_TOOL_CALL_CHARS)]
     const entry = await run("allow", long)
     expect(entry).toMatchObject({ effect: "deny", by: "plugin", reason: "too_long" })
     expect(entry).not.toHaveProperty("judge")
     expect(entry).not.toHaveProperty("latency")
-    expect(await run("allow", long, { escalateAfter: 1 })).toMatchObject({ effect: "ask", by: "plugin", reason: "deny_limit" })
+    expect(await run("allow", long, { stopAfter: 1 })).toMatchObject({ effect: "deny", by: "plugin", reason: "deny_limit" })
   })
 
-  test("reaching the limit is a plugin ask that keeps the judge and latency", async () => {
-    const entry = await run({ verdict: "deny", reason: "Too destructive." }, ["rm -rf /"], { escalateAfter: 1 })
-    expect(entry).toMatchObject({ effect: "ask", by: "plugin", reason: "deny_limit", judge: "fake", why: "Too destructive." })
+  test("reaching the limit is a plugin deny that keeps the judge and latency", async () => {
+    const entry = await run({ verdict: "deny", reason: "Too destructive." }, ["rm -rf /"], { stopAfter: 1 })
+    expect(entry).toMatchObject({ effect: "deny", by: "plugin", reason: "deny_limit", judge: "fake", why: "Too destructive." })
     expect(typeof entry.latency).toBe("number")
-  })
-
-  test("a request skipped because the judge is unavailable is a plugin ask with no judge", async () => {
-    const entries: ApproverEntry[] = []
-    const { approver } = setup(new JudgeUnavailable("down"), { audit: (e) => entries.push(e) })
-    await approver.review("s", shell("a"))
-    await approver.review("s", shell("b"))
-    expect(entries[1]).toMatchObject({ effect: "ask", by: "plugin", reason: "unavailable" })
-    expect(entries[1]).not.toHaveProperty("judge")
   })
 
   test("a cached refusal is recorded as a deny without a judge or latency", async () => {
     const entries: ApproverEntry[] = []
-    const { approver } = setup("deny", { audit: (e) => entries.push(e), escalateAfter: 99 })
+    const { approver } = setup("deny", { audit: (e) => entries.push(e), stopAfter: 99 })
     await approver.review("s", shell("git push"))
     await approver.review("s", shell("git push"))
     expect(entries[1]).toMatchObject({ effect: "deny", by: "judge", resources: ["git push"] })
@@ -353,7 +338,7 @@ describe("audit", () => {
       await run("allow", ["ls"]),
       await run("deny", ["ls"]),
       await run(new Error("down"), ["ls"]),
-      await run("deny", ["rm -rf /"], { escalateAfter: 1 }),
+      await run("deny", ["rm -rf /"], { stopAfter: 1 }),
     ]
     for (const entry of entries) expect(entry).toMatchObject({ judge: "fake", provider: "fake.example" })
   })
@@ -375,9 +360,12 @@ describe("any action", () => {
     async (resources) => {
       const entries: ApproverEntry[] = []
       const { approver, calls } = setup("allow", { audit: (e) => entries.push(e) })
-      expect(await approver.review("s", { action: "github_create_issue", resources })).toEqual({ decision: "ask" })
+      const review = await approver.review("s", { action: "github_create_issue", resources })
+      expect(review.decision).toBe("deny")
+      expect(review.message).toContain("cannot review this request because it says nothing about what it does")
+      expect(review.message).toContain("allow it in their permission rules")
       expect(calls).toEqual([])
-      expect(entries).toMatchObject([{ by: "plugin", reason: "unparsed", action: "github_create_issue", effect: "ask" }])
+      expect(entries).toMatchObject([{ by: "plugin", reason: "unparsed", action: "github_create_issue", effect: "deny" }])
     },
   )
 

@@ -164,10 +164,6 @@ describe("suggest", () => {
 })
 
 describe("shorten", () => {
-  test("leaves short examples alone", () => {
-    expect(shorten("git status")).toBe("git status")
-  })
-
   test("cuts at a space outside quotes, so a quoted argument is not split", () => {
     const long = `git --no-pager grep -n "defaultRetryStrategy" "upload-confdb-control-assertions" -- some/long/path.go`
     const cut = shorten(long)

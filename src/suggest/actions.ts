@@ -28,11 +28,7 @@ interface Stat {
 
 const newStat = (): Stat => ({ allows: 0, blocked: false, sessions: new Set(), examples: new Set() })
 
-/**
- * The rule a URL would be covered by, and whether the URL itself rules that out. Plain http, credentials and a query
- * string are what a `/*` rule would let through without the judge, since a query can carry data out. Private
- * hosts and anything that is not a URL give no rule at all.
- */
+/** The rule a URL would be covered by, and whether the URL rules that out: plain http, credentials or a query string could carry data out. Private hosts and non-URLs give no rule. */
 function webfetchRule(raw: string): { rule: string; tainted: boolean } | undefined {
   let url: URL
   try {
@@ -54,12 +50,7 @@ function webfetchRule(raw: string): { rule: string; tainted: boolean } | undefin
 
 const examplesOf = (s: Stat) => [...s.examples].sort((a, b) => a.length - b.length).slice(0, MAX_EXAMPLES).map(shorten)
 
-/**
- * Proposes webfetch allow rules from the URLs the judge has allowed. A rule covers an origin (`https://docs.example.com/*`),
- * or an owner on hosts that serve many people's content (`https://github.com/canonical/*`). It is proposed only if the
- * judge never asked or denied a URL it would cover, no allowed use carried a query, credentials or plain http, it was
- * allowed at least `minUses` times, and no specific ask or deny rule overlaps it.
- */
+/** Proposes webfetch allow rules for origins, or owners on hosts that serve many people's content. Only if the judge never asked or denied a URL it would cover, no allowed use was risky, it was allowed at least `minUses` times, and no ask or deny rule overlaps it. */
 export function suggestWebfetch(entries: readonly AuditEntry[], rules: readonly ShellRule[], minUses = MIN_USES): Candidate[] {
   const stats = new Map<string, Stat>()
   for (const entry of entries) {
@@ -91,14 +82,12 @@ export function suggestWebfetch(entries: readonly AuditEntry[], rules: readonly 
   return out.sort((a, b) => b.allows - a.allows || a.pattern.localeCompare(b.pattern))
 }
 
-/** How many requests the judge reviewed for each action, including those it did not allow. */
 export function reviewedCounts(entries: readonly AuditEntry[]): Record<string, number> {
   const counts: Record<string, number> = Object.fromEntries(ACTIONS.map((a) => [a, 0]))
   for (const e of entries) if (e.by === "judge" && e.action in counts) counts[e.action]!++
   return counts
 }
 
-/** How many sessions the judge reviewed at least one request in, for each action. */
 export function reviewedSessions(entries: readonly AuditEntry[]): Record<string, number> {
   const seen: Record<string, Set<string>> = Object.fromEntries(ACTIONS.map((a) => [a, new Set<string>()]))
   for (const e of entries) if (e.by === "judge" && e.action in seen) seen[e.action]!.add(e.sessionID)
@@ -107,10 +96,7 @@ export function reviewedSessions(entries: readonly AuditEntry[]): Record<string,
 
 const words = (rule: string) => rule.split(" ").filter(Boolean)
 
-/**
- * Facts about how a shell pattern relates to the config, for whoever reviews it. Nothing here vetoes a candidate: it
- * cannot tell what a command does, only where the pattern and the rules are written differently.
- */
+/** Facts about how a shell pattern relates to the config. Nothing here vetoes a candidate. */
 function shellNotes(pattern: string, rules: readonly ShellRule[]): string[] {
   const rule = words(pattern.replace(/ \*$/, ""))
   const notes: string[] = []
@@ -128,7 +114,6 @@ function shellNotes(pattern: string, rules: readonly ShellRule[]): string[] {
   return notes
 }
 
-/** Adds the notes to each candidate that has any, after the note it already carries. */
 function annotate(candidates: readonly Candidate[], rules: readonly ActionRule[]): Candidate[] {
   return candidates.map((c) => {
     if (c.action !== "shell") return c
@@ -137,10 +122,7 @@ function annotate(candidates: readonly Candidate[], rules: readonly ActionRule[]
   })
 }
 
-/**
- * Candidates for each of `actions`, shell first. `rules` is the whole config; each action sees its own and the `*` rules.
- * A candidate that an allow rule already covers is dropped, so a suggestion only ever widens what the config allows.
- */
+/** Candidates for each of `actions`, shell first. One an allow rule already covers is dropped, so a suggestion only widens what the config allows. */
 export function suggestAll(
   entries: readonly AuditEntry[],
   history: readonly string[],
@@ -158,14 +140,9 @@ export function suggestAll(
   )
 }
 
-/** Whether a command name resolves to something a shell can run. */
 export type Resolver = (name: string) => boolean
 
-/**
- * Asks the user's shell, `command -v`, since that is the lookup opencode's non-interactive shell makes. Aliases and
- * functions from an rc file are not found, and a rule for one could not match there either. Anything with a `/` is a
- * path, which depends on the working directory, so it is taken as found. A shell that cannot start falls back to `sh`.
- */
+/** Asks the user's shell with `command -v`, the lookup opencode's non-interactive shell makes. A name with a `/` is a path and counts as found. A shell that cannot start falls back to `sh`. */
 export function shellResolver(shell = process.env.SHELL || "sh"): Resolver {
   const cache = new Map<string, boolean>()
   return (name) => {
@@ -184,7 +161,6 @@ export function shellResolver(shell = process.env.SHELL || "sh"): Resolver {
   }
 }
 
-/** Splits off the shell candidates whose command name does not resolve. Other actions pass through. */
 export function withoutUnresolved(candidates: readonly Candidate[], resolves: Resolver): { candidates: Candidate[]; skipped: string[] } {
   const skipped = new Set<string>()
   const kept = candidates.filter((c) => {

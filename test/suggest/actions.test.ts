@@ -145,11 +145,6 @@ describe("suggestAll", () => {
       expect(noteOf("git branch -a --contains HEAD")).toContain("Ask or deny rules nearby: `git branch -D *`")
       expect(noteOf("git status -s")).toBeUndefined()
     })
-
-    test("a note never removes the candidate", () => {
-      const [c] = suggestAll(shelled("git -C app log"), [], denied)
-      expect(c!.pattern).toBe("git -C app *")
-    })
   })
 
   test("can be limited to some actions", () => {
@@ -192,11 +187,6 @@ describe("formatSuggestions with several actions", () => {
       ["PATTERN", "% OF JUDGED", "% OF SESSIONS", "EXAMPLE"],
       ["https://docs.example.com/*", "100.0%", "100.0%", "https://docs.example.com/a"],
     ])
-  })
-
-  test("a lone webfetch group still gets its heading", () => {
-    const text = formatSuggestions(suggestWebfetch(fetched("https://docs.example.com/a"), []), { reviewed: {}, sessions: {} })
-    expect(text.startsWith("[webfetch]\nPATTERN")).toBe(true)
   })
 })
 

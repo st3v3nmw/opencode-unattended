@@ -180,41 +180,12 @@ describe("non-shell requests", () => {
     expect(seen[0]!.request.line).toBeUndefined()
   })
 
-  describe("after the user was asked", () => {
-    const event = (id: string) => ({
-      action: "shell",
-      resources: ["git push"],
-      effect: "ask" as const,
-      source: { type: "tool" as const, messageID: "m", id },
-    })
-    const escalate = async () => {
-      const loaded = await load({ "git push": "deny" }, { options: { escalateAfter: 2 } })
-      expect((await loaded.run(event("call-1"))).effect).toBe("deny")
-      expect((await loaded.run(event("call-2"))).effect).toBe("ask")
-      expect(seen).toHaveLength(1)
-      return loaded
-    }
-
-    test("a repeat is turned back from the cache when the user was asked but the call never ran", async () => {
-      const { run } = await escalate()
-      expect((await run(event("call-3"))).effect).toBe("deny")
-      expect(seen).toHaveLength(1)
-    })
-
-    test("a repeat is judged afresh once the call the user was asked about starts running", async () => {
-      const { run, toolHooks } = await escalate()
-      toolHooks["execute.before"]!({ tool: "shell", id: "call-2", input: { command: "git push" } })
-      expect((await run(event("call-3"))).effect).toBe("deny")
-      expect(seen).toHaveLength(2)
-    })
-
-  })
-
-  test("a run of turned-back requests reaches the user, and an allow in between starts the run again", async () => {
+  test("a run of turned-back requests ends with the agent told to stop, never with a prompt, and an allow starts the run again", async () => {
     const { run } = await load({ a: "deny", b: "deny", ok: "allow" }, { options: { escalateAfter: 2 } })
-    const effects = []
-    for (const resource of ["a", "ok", "a", "b", "a"]) effects.push((await run({ action: "shell", resources: [resource], effect: "ask" })).effect)
-    expect(effects).toEqual(["deny", "allow", "deny", "ask", "deny"])
+    const results = []
+    for (const resource of ["a", "ok", "a", "b", "a"]) results.push(await run({ action: "shell", resources: [resource], effect: "ask" }))
+    expect(results.map((r) => r.effect)).toEqual(["deny", "allow", "deny", "deny", "deny"])
+    expect(results.map((r) => r.message?.includes("Stop now"))).toEqual([false, undefined, false, true, true])
   })
 })
 
@@ -257,10 +228,49 @@ describe("plugin telemetry", () => {
       ["judge", "shell", ["ls"], "allow"],
       ["config", "shell", [], "allow"],
       ["config", "edit", [], "allow"],
+      ["config", "shell", ["rm"], "deny"],
     ])
     expect(log.every((e) => e.directory === "/work/app" && e.sessionID === "s")).toBe(true)
     expect(log[0]).toMatchObject({ judge: "table" })
     expect(log[1]).not.toHaveProperty("judge")
+  })
+
+  describe("a request your config denies", () => {
+    const blocked = (id: string, permission: string, resources: string[]) => ({
+      tool: "shell",
+      id,
+      sessionID: "s",
+      status: "error",
+      error: { _tag: "Tool.Error", message: "Unable to execute command", error: { _tag: "Permission.BlockedError", permission, resources, rules: [] } },
+    })
+
+    test("never reaches the evaluate hook, so it is recorded from the failed call, with what it was for", async () => {
+      const dir = logDir()
+      const { toolHooks } = await load({}, { options: { auditLog: { enabled: true }, dataDir: dir } })
+      toolHooks["execute.after"]!(blocked("c1", "shell", ["git commit -m x"]))
+      expect(readEntries(dir)).toMatchObject([{ by: "config", action: "shell", resources: ["git commit -m x"], effect: "deny", sessionID: "s" }])
+    })
+
+    test("is not counted again when the plugin denied it itself, but a second permission of the same call is", async () => {
+      const dir = logDir()
+      const { run, toolHooks } = await load({ x: "deny" }, { options: { auditLog: { enabled: true }, dataDir: dir } })
+      await run({ action: "shell", resources: ["x"], effect: "ask", source: { type: "tool", messageID: "m", id: "c2" } })
+      toolHooks["execute.after"]!(blocked("c2", "shell", ["x"]))
+      toolHooks["execute.after"]!(blocked("c2", "external_directory", ["/etc/*"]))
+      expect(readEntries(dir).map((e) => [e.by, e.action, e.effect])).toEqual([
+        ["judge", "shell", "deny"],
+        ["config", "external_directory", "deny"],
+      ])
+    })
+
+    test("is told apart from any other failure of a call", async () => {
+      const dir = logDir()
+      const { toolHooks } = await load({}, { options: { auditLog: { enabled: true }, dataDir: dir } })
+      toolHooks["execute.after"]!({ tool: "shell", id: "c3", sessionID: "s", status: "completed", result: {} })
+      toolHooks["execute.after"]!({ tool: "shell", id: "c4", sessionID: "s", status: "error", error: { _tag: "Tool.Error", message: "exit 2" } })
+      toolHooks["execute.after"]!({ tool: "shell", id: "c5", sessionID: "s", status: "error", error: null })
+      expect(readEntries(dir)).toEqual([])
+    })
   })
 
   test("removes monthly files older than the retention window when it loads", async () => {
