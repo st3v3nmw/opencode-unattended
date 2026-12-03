@@ -32,6 +32,13 @@ describe.skipIf(process.platform !== "darwin")("on macOS, with the default polic
     const result = spawnSync(box.wrapper("/bin/zsh"), ["-c", command], { cwd: project, env, encoding: "utf8", timeout: 20_000 })
     return { out: result.stdout.trim(), err: result.stderr.trim(), status: result.status }
   }
+  test("a command does not get the variables dropped, and does get the rest", () => {
+    const where = dirs(main, { env: {}, home: join(root, "home"), temp: join(root, "scratch"), plugin: dataDir })
+    const box = createSandbox({ entries: effective(resolve({ defaults: defaults({ git: gitDirs(main) }) }, where)), dir: join(dataDir, "sandbox"), drop: ["DECOY_TOKEN"] })
+    const result = spawnSync(box.wrapper("/bin/zsh"), ["-c", 'echo "[$DECOY_TOKEN][$DECOY_KEPT]"'], { cwd: main, env: { ...process.env, DECOY_TOKEN: "decoy-secret", DECOY_KEPT: "fine" }, encoding: "utf8" })
+    expect(result.stdout.trim()).toBe("[][fine]")
+  })
+
   const committing = (message: string) => `git -c commit.gpgsign=false -c user.name=t -c user.email=t@example.com commit -qm ${message}`
 
   test("the project can be read, and writes land in the project and the scratch directory only", () => {

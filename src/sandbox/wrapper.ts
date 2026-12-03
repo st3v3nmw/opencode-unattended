@@ -22,6 +22,9 @@ function ancestors(entries: readonly Entry[]): string[] {
   return denied.some((entry) => entry.path === "/") ? [...rules, `(allow file-read-data (literal "/"))`, `(allow file-read-metadata (literal "/") (regex #"^/[^/]+$"))`] : rules
 }
 
+/** The command's start, which takes the named variables out of its environment. */
+const unset = (names: readonly string[]) => (names.length ? `/usr/bin/env ${names.map((name) => `-u ${POSIX_QUOTE(name)}`).join(" ")} ` : "")
+
 /** Everything is allowed, then each entry narrows its path. The last matching rule wins, so entries come least specific first. */
 export function seatbeltProfile(entries: readonly Entry[], held: readonly string[] = []): string {
   const rules = entries.flatMap(({ path, level, glob }) => {
@@ -79,8 +82,9 @@ export function withHolders(listed: readonly Entry[], policy: readonly Entry[]):
 /**
  * Runs the shell in bubblewrap. Each option goes in front of the last, so entries are written deepest first. Paths that don't exist are skipped.
  * When `/` is denied the root starts empty and only what the entries open is bound into it.
+ * A command gets its own process IDs and a /proc of its own, so it cannot see or read the environment of OpenCode or anything else of yours.
  */
-export function bwrapScript(shell: string, entries: readonly Entry[]): string {
+export function bwrapScript(shell: string, entries: readonly Entry[], drop: readonly string[] = []): string {
   const empty = entries[0]?.path === "/" && entries[0].level === "deny"
   const used = empty ? entries.slice(1) : entries
   const open = (at: number, path: string) => !empty || used.slice(0, at).some((other) => other.level !== "deny" && within(path, other.path))
@@ -94,13 +98,15 @@ export function bwrapScript(shell: string, entries: readonly Entry[]): string {
       return [`if [ -e ${p} ]; then set -- ${bind} ${p} ${p} "$@"; fi`]
     })
   const streams = empty ? [["fd", "fd"], ...["stdin", "stdout", "stderr"].map((name, fd) => [`fd/${fd}`, name])].map(([from, name]) => `set -- --symlink /proc/self/${from} /dev/${name} "$@"`) : []
-  return ["#!/bin/sh", `set -- -- ${POSIX_QUOTE(shell)} "$@"`, ...mounts, ...streams, `exec bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent "$@"`, ""].join("\n")
+  return ["#!/bin/sh", `set -- -- ${POSIX_QUOTE(shell)} "$@"`, ...mounts, ...streams, `exec ${unset(drop)}bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent --unshare-pid --proc /proc "$@"`, ""].join("\n")
 }
 
 export interface SandboxOptions {
   entries: readonly Entry[]
   dir: string
   platform?: NodeJS.Platform
+  /** Variables the command does not inherit. */
+  drop?: readonly string[]
   /** How patterns are listed on Linux, where the kernel cannot match them. */
   walk?: Walk
   now?: () => number
@@ -133,7 +139,7 @@ function put(dir: string, name: string, text: string, mode: number): string {
   return path
 }
 
-export function createSandbox({ entries, dir, platform = process.platform, walk, now = Date.now }: SandboxOptions): Sandbox {
+export function createSandbox({ entries, dir, platform = process.platform, drop = [], walk, now = Date.now }: SandboxOptions): Sandbox {
   const remembered = new Map<Entry, { at: number; keep: number; paths: string[] }>()
   const gaps = new Map<string, string>()
 
@@ -171,9 +177,9 @@ export function createSandbox({ entries, dir, platform = process.platform, walk,
     if (platform === "darwin") {
       const profile = seatbeltProfile(entries, held())
       const path = put(dir, `profile-${hash(profile)}.sb`, profile, 0o600)
-      return `#!/bin/sh\nexec /usr/bin/sandbox-exec -f ${POSIX_QUOTE(path)} ${POSIX_QUOTE(shell)} "$@"\n`
+      return `#!/bin/sh\nexec ${unset(drop)}/usr/bin/sandbox-exec -f ${POSIX_QUOTE(path)} ${POSIX_QUOTE(shell)} "$@"\n`
     }
-    if (platform === "linux") return bwrapScript(shell, withHolders(listed(), entries))
+    if (platform === "linux") return bwrapScript(shell, withHolders(listed(), entries), drop)
     throw new Error(`the sandbox supports macOS and Linux, not ${platform}`)
   }
 

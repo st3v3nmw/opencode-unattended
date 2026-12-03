@@ -12,7 +12,7 @@ describe("parseOptions defaults", () => {
       stopAfter: 5,
       dataDir: DEFAULT_DATA_DIR,
       auditLog: { enabled: true },
-      sandbox: { enabled: false, filesystem: {} },
+      sandbox: { enabled: false, filesystem: {}, env: [] },
       projects: {},
     })
   })
@@ -64,10 +64,15 @@ describe("parseOptions overrides", () => {
     expect(() => parseOptions({ judge: { ...JUDGE, stopAfter: 0 } })).toThrow("judge.stopAfter must be an integer of at least 1")
   })
 
+  test("sandbox.env takes names and patterns, with ! to keep one, and refuses anything else", () => {
+    expect(parseOptions({ judge: JUDGE, sandbox: { env: ["AWS_*", "!SSH_AUTH_SOCK"] } }).sandbox.env).toEqual(["AWS_*", "!SSH_AUTH_SOCK"])
+    for (const env of ["AWS_*", ["A=B"], [""], ["!"], [1]]) expect(() => parseOptions({ judge: JUDGE, sandbox: { env } })).toThrow("sandbox.env")
+  })
+
   test("the sandbox can be switched on, and given a level for each path", () => {
     const filesystem = { "~/.aws": "deny", "${project}/.git/hooks": "read-only", "~/.aws/config": "read-write" } as const
-    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true, filesystem } }).sandbox).toEqual({ enabled: true, filesystem })
-    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true } }).sandbox).toEqual({ enabled: true, filesystem: {} })
+    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true, filesystem } }).sandbox).toEqual({ enabled: true, filesystem, env: [] })
+    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true } }).sandbox).toEqual({ enabled: true, filesystem: {}, env: [] })
   })
 
   test("projects override the sandbox of the directories they name", () => {

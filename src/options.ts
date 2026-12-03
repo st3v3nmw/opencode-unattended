@@ -1,6 +1,7 @@
 import { DEFAULT_DATA_DIR } from "./audit/audit.ts"
 import type { JudgeOptions } from "./judge/judge.ts"
 import { LEVELS, type Files } from "./sandbox/policy.ts"
+import { ENTRY } from "./sandbox/env.ts"
 import { dirs, expandPath, unknownVariables } from "./sandbox/paths.ts"
 
 export interface Settings {
@@ -13,6 +14,8 @@ export interface Settings {
   sandbox: {
     enabled: boolean
     filesystem: Files
+    /** Names or patterns of variables commands do not inherit, and `!NAME` for ones kept despite the defaults. */
+    env: string[]
   }
   projects: Record<string, Files>
 }
@@ -60,14 +63,24 @@ function filesystem(value: unknown, name: string, { project }: { project: boolea
 function parseSandbox(raw: unknown): Settings["sandbox"] {
   if (raw !== undefined && !isRecord(raw)) throw new Error('sandbox must be an object such as { "enabled": true }')
   const value = raw ?? {}
-  only(value, "sandbox", ["enabled", "filesystem"], {
+  only(value, "sandbox", ["enabled", "filesystem", "env"], {
     ...RENAMED,
     required: "there is no such option, because a sandbox that can't start now always stops the session and says why",
   })
   return {
     enabled: flag(value.enabled, "sandbox.enabled"),
     filesystem: filesystem(value.filesystem, "sandbox.filesystem", { project: true }),
+    env: envEntries(value.env),
   }
+}
+
+function envEntries(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error('sandbox.env must be a list of names, such as ["AWS_*", "!SSH_AUTH_SOCK"]')
+  for (const entry of value) {
+    if (typeof entry !== "string" || !ENTRY.test(entry)) throw new Error(`sandbox.env has "${String(entry)}", which must be a name or a pattern with *, with ! in front to keep it`)
+  }
+  return value as string[]
 }
 
 function parseProjects(raw: unknown): Settings["projects"] {

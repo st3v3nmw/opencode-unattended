@@ -7,7 +7,7 @@ import { createSandbox } from "../../src/sandbox/wrapper.ts"
 import { GUARDED } from "../../src/sandbox/guard.ts"
 import { readSnapshots } from "../../src/sandbox/snapshot.ts"
 
-const SANDBOX = { enabled: true, filesystem: {} }
+const SANDBOX = { enabled: true, filesystem: {}, env: [] }
 const settings = (extra: Partial<Parameters<typeof startSandbox>[1]> = {}, dir = dataDir()) => ({ sandbox: SANDBOX, projects: {}, dataDir: dir, ...extra })
 
 function host(tools: string[] = GUARDED) {
@@ -110,6 +110,27 @@ describe("when it starts", () => {
     expect(bash.shell).not.toBe(zsh.shell)
     await Promise.all(started.registrations.map((r) => r.dispose()))
     expect(disposed.sort()).toEqual(["shell", "tool"])
+  })
+})
+
+describe("the environment commands get", () => {
+  test("names of what is dropped, with why, go to the snapshot and out of each command's env, and no value is written anywhere", async () => {
+    const dir = dataDir()
+    const { ctx } = host()
+    const env = { PATH: "/usr/bin:/bin", MY_TOKEN: "hunter2-value", FOO_ID: "1", PLAIN: "sk-abcdefghijklmnopqrstuv" }
+    await startSandbox(ctx, settings({ sandbox: { ...SANDBOX, env: ["FOO_*"] } }, dir), { warn: () => {}, platform: "win32", env })
+    expect(readSnapshots(dir)[0]!.env).toEqual([{ name: "FOO_ID", why: "config" }, { name: "MY_TOKEN", why: "name" }, { name: "PLAIN", why: "value" }])
+    expect(JSON.stringify(readSnapshots(dir))).not.toContain("hunter2")
+  })
+
+  test.skipIf(!works)("the hook removes them from the env OpenCode hands it, and the wrapper unsets them", async () => {
+    const dir = dataDir()
+    const { ctx, hooks } = host()
+    await startSandbox(ctx, settings({}, dir), { warn: () => {}, env: { PATH: process.env.PATH, MY_TOKEN: "x" } })
+    const event = { shell: "/bin/sh", env: { KEEP: "1", OTHER_SECRET: "2" } as Record<string, string | undefined> }
+    hooks[0]!(event)
+    expect(event.env).toEqual({ KEEP: "1" })
+    expect(readFileSync(event.shell, "utf8")).toContain("-u 'MY_TOKEN'")
   })
 })
 

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process"
 import { readFileSync, statSync } from "node:fs"
 import { delimiter, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path"
 import type { Settings } from "../options.ts"
+import { scrub } from "./env.ts"
 import { guard, type Refused } from "./guard.ts"
 import { PatternError, dirs } from "./paths.ts"
 import { canonical, defaults, effective, resolve, within } from "./policy.ts"
@@ -14,7 +15,7 @@ interface Registration {
 
 export interface Host {
   location: { directory: string }
-  shell: { hook(name: "create.before", callback: (event: { shell: string }) => void): Promise<Registration> }
+  shell: { hook(name: "create.before", callback: (event: { shell: string; env?: Record<string, string | undefined> }) => void): Promise<Registration> }
   tool: { transform(callback: (editor: any) => void): Promise<Registration> }
 }
 
@@ -47,7 +48,8 @@ export async function startSandbox(
   const entries = resolve({ defaults: defaults(surroundings), config: options.filesystem, projects }, where, { platform })
   const policy = effective(entries)
   const dir = join(dataDir, "sandbox")
-  const box = createSandbox({ entries: policy, dir: canonical(dir), platform })
+  const dropped = scrub(env ?? process.env, options.env)
+  const box = createSandbox({ entries: policy, dir: canonical(dir), platform, drop: dropped.map(({ name }) => name) })
 
   // A policy for your home directory, or above it, would leave all of it writable.
   const wide = within(canonical(where.home), canonical(where.project))
@@ -55,7 +57,7 @@ export async function startSandbox(
   const problem = found?.reason
   const broken = found === undefined ? undefined : unusable(found.reason, platform, found.remedy)
   const gaps = box.gaps()
-  writeSnapshot(dataDir, { project: where.project, time: Date.now(), active: !problem, ...(problem ? { problem } : {}), ...(gaps.length ? { gaps } : {}), entries })
+  writeSnapshot(dataDir, { project: where.project, time: Date.now(), active: !problem, ...(problem ? { problem } : {}), ...(gaps.length ? { gaps } : {}), ...(dropped.length ? { env: dropped } : {}), entries })
   for (const gap of gaps) warn(`opencode-unattended: ${gap}`)
   if (problem) warn(`opencode-unattended: the sandbox cannot start (${problem}). Shell commands and file tools are refused until it can.`)
 
@@ -68,6 +70,7 @@ export async function startSandbox(
       if (broken !== undefined) throw new Error(broken)
       try {
         event.shell = box.wrapper(event.shell)
+        if (event.env) for (const { name } of scrub(event.env, options.env)) delete event.env[name]
       } catch (error) {
         throw new Error(unusable(error instanceof Error ? error.message : String(error), platform, error instanceof PatternError ? error.remedy : undefined))
       }

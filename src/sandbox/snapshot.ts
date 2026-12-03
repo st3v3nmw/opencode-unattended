@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import type { Dropped } from "./env.ts"
 import type { Entry } from "./policy.ts"
 
 /** What the sandbox is doing for one project, written at start so the command line can show it. */
@@ -11,6 +12,8 @@ export interface Snapshot {
   active: boolean
   problem?: string
   gaps?: string[]
+  /** The variables commands do not get. Names only. */
+  env?: Dropped[]
   entries: Entry[]
 }
 
@@ -44,11 +47,11 @@ const shorten = (path: string, home = homedir()) => (home && (path === home || p
 
 export function formatPolicy(snapshots: readonly Snapshot[], home = homedir()): string {
   return snapshots
-    .map(({ project, active, problem, gaps = [], entries }) => {
+    .map(({ project, active, problem, gaps = [], env = [], entries }) => {
       const width = Math.max(0, ...entries.map((entry) => shorten(entry.path, home).length))
       const state = active ? "running" : `not running${problem ? ` (${problem})` : ""}`
       const rows = entries.map((entry) => `  ${shorten(entry.path, home).padEnd(width)}  ${entry.level.padEnd(10)}  ${entry.from}`)
-      return [`${shorten(project, home)}: sandbox ${state}`, ...(rows.length ? rows : ["  no paths"]), ...gaps.map((gap) => `  gap: ${gap}`)].join("\n")
+      return [`${shorten(project, home)}: sandbox ${state}`, ...(rows.length ? rows : ["  no paths"]), ...gaps.map((gap) => `  gap: ${gap}`), ...(env.length ? [`  env dropped: ${env.map(({ name, why }) => `${name} (${why})`).join(", ")}`] : [])].join("\n")
     })
     .join("\n\n")
 }

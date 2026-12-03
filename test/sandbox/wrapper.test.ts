@@ -118,7 +118,7 @@ describe("bwrapScript", () => {
     expect(script).toContain(`if [ -e '/a/b' ]; then set -- --ro-bind '/a/b' '/a/b' "$@"; fi`)
     expect(script).toContain(`if [ -e '/a/b/c' ]; then set -- --bind '/a/b/c' '/a/b/c' "$@"; fi`)
     expect(script).toContain(`'/it'\\''s'`)
-    expect(script.trimEnd().split("\n").at(-1)).toBe('exec bwrap --dev-bind / / --die-with-parent "$@"')
+    expect(script.trimEnd().split("\n").at(-1)).toBe('exec bwrap --dev-bind / / --die-with-parent --unshare-pid --proc /proc "$@"')
   })
 
   test("writes the deepest entry first, because each option is put in front of the last, so the shallowest comes first to bubblewrap", () => {
@@ -140,7 +140,7 @@ describe("bwrapScript", () => {
 
   test("a denied root starts the sandbox empty and binds in only what is open, and masks only inside what is open", () => {
     const base = bwrapScript("/bin/sh", [entry("/", "deny"), entry("/usr", "read-only"), entry("/home", "deny"), entry("/home/me", "deny"), entry("/work", "read-write"), entry("/work/.env", "deny")])
-    expect(base.trimEnd().split("\n").at(-1)).toBe('exec bwrap --die-with-parent "$@"')
+    expect(base.trimEnd().split("\n").at(-1)).toBe('exec bwrap --die-with-parent --unshare-pid --proc /proc "$@"')
     expect(base).not.toContain("--dev-bind / /")
     expect(base).toContain(`set -- --ro-bind '/usr' '/usr' "$@"`)
     expect(base).toContain(`set -- --bind '/work' '/work' "$@"`)
@@ -149,8 +149,17 @@ describe("bwrapScript", () => {
     expect(base).not.toContain("--tmpfs '/'")
   })
 
+  test("variables to drop are unset before bwrap starts, and a name cannot break out of its quotes", () => {
+    expect(bwrapScript("/bin/sh", [entry("/", "read-only")], ["A_TOKEN", "it's"]).trimEnd().split("\n").at(-1)).toBe(`exec /usr/bin/env -u 'A_TOKEN' -u 'it'\\''s' bwrap --dev-bind / / --die-with-parent --unshare-pid --proc /proc "$@"`)
+    expect(bwrapScript("/bin/sh", [entry("/", "read-only")])).not.toContain("/usr/bin/env")
+  })
+
+  test("a command gets a /proc of its own in its own process namespace, however the root is set", () => {
+    for (const root of ["deny", "read-only"] as const) expect(bwrapScript("/bin/sh", [entry("/", root)])).toContain("--unshare-pid --proc /proc")
+  })
+
   test("in an empty root the standard streams are links into /proc, since bwrap cannot bind a path that resolves to a pipe", () => {
-    const empty = bwrapScript("/bin/sh", [entry("/", "deny"), entry("/proc", "read-only")])
+    const empty = bwrapScript("/bin/sh", [entry("/", "deny")])
     for (const [fd, name] of [["0", "stdin"], ["1", "stdout"], ["2", "stderr"]]) expect(empty).toContain(`--symlink /proc/self/fd/${fd} /dev/${name}`)
     expect(empty).toContain("--symlink /proc/self/fd /dev/fd")
     expect(bwrapScript("/bin/sh", [entry("/", "read-only")])).not.toContain("--symlink")

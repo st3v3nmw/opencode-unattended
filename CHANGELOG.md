@@ -7,6 +7,7 @@ All notable changes are listed here, newest first. The format follows [Keep a Ch
 ### Added
 
 - An optional sandbox, off unless `sandbox.enabled` is set. Shell commands run inside `sandbox-exec` (macOS) or `bubblewrap` (Linux), and the file tools refuse the same paths. It doesn't change what is allowed, only what an allowed request can reach. Everything is denied except what programs need to run. Writes go to the project, scratch and cache directories and the repository's git directories, with hooks and config read-only. Your home directory, `.env` files and OpenCode's data are denied. `sandbox.filesystem` sets `deny`, `read-only` or `read-write` per path, and `projects` overrides it per directory. If it can't start, every shell command and file tool call is refused and the agent is told to stop and report why.
+- Commands in the sandbox don't inherit credentials from your environment: variables named like one, values shaped like one, `SSH_AUTH_SOCK` and the reviewer's key are dropped. `sandbox.env` adds names or keeps one with `!NAME`.
 - `opencode-unattended policy` prints what the sandbox protects in each project, where each entry came from, and whether it is running there.
 - Audit entries for shell requests that were allowed carry `"sandboxed": true` while the sandbox is running, and each file tool call it refuses is logged as `by: "sandbox"`.
 - Requests your rules deny are now in the audit log, with what they were for. OpenCode never passed them to the plugin, so they are read from the failed call.

@@ -18,7 +18,7 @@ export interface Entry {
   glob?: Glob
 }
 
-/** Devices commands use routinely. Every other device stays closed. On Linux the standard streams are links into /proc, made by the wrapper. */
+/** Devices commands use routinely. Every other device stays closed. On Linux the standard streams are links into /proc, made by the wrapper, which gives commands a /proc of their own. */
 const NULLS: Files = {
   "/dev/null": "read-write",
   "/dev/zero": "read-write",
@@ -35,7 +35,7 @@ const DEVICES = {
 /** What programs need to start and run, none of it secret. */
 const SYSTEM = {
   darwin: ["/usr", "/bin", "/sbin", "/System", "/Library/Developer/CommandLineTools", "/etc", "/Library/Preferences/com.apple.networkd.plist", "/private/var/select", "/private/var/db/timezone", "/opt/homebrew"],
-  other: ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/sys", "/proc", "/snap", "/run/systemd/resolve", "/home/linuxbrew/.linuxbrew"],
+  other: ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/sys", "/snap", "/run/systemd/resolve", "/home/linuxbrew/.linuxbrew"],
 } as const
 
 export interface Surroundings {
@@ -56,8 +56,6 @@ const readOnly = (paths: readonly string[]): [string, Level][] => paths.map((pat
 export const defaults = ({ git = [], platform = process.platform, bin = [], gitFiles = [] }: Surroundings = {}): Files => ({
   "/": "deny",
   ...Object.fromEntries(readOnly(platform === "darwin" ? SYSTEM.darwin : SYSTEM.other)),
-  // Every process of yours can read the environment of the others here, and OpenCode's holds the key to the reviewer.
-  ...(platform === "darwin" ? {} : { "/proc/*/environ": "deny" as Level }),
   // Your credentials live here. What tools need is opened below.
   "${home}": "deny",
   "${home}/.rustup": "read-only",
