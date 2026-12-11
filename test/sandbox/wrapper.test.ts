@@ -134,6 +134,7 @@ describe("bwrapScript", () => {
   test("masks a denied directory, replaces a denied file, mounts the rest as each says, then runs the shell with its arguments", () => {
     expect(script).toContain(`set -- -- '/bin/zsh' "$@"`)
     expect(script).toContain(`if [ -d '/a' ]; then set -- --tmpfs '/a' "$@"; elif [ -e '/a' ]; then set -- --ro-bind /dev/null '/a' "$@"; fi`)
+    expect(script).toContain(`if [ -L '/a' ]; then t=$(readlink -f '/a'); if [ -d "$t" ]; then set -- --tmpfs "$t" "$@"; elif [ -e "$t" ]; then set -- --ro-bind /dev/null "$t" "$@"; fi; else if [ -d '/a' ]`)
     expect(script).toContain(`if [ -e '/a/b' ]; then set -- --ro-bind '/a/b' '/a/b' "$@"; fi`)
     expect(script).toContain(`if [ -e '/a/b/c' ]; then set -- --bind '/a/b/c' '/a/b/c' "$@"; fi`)
     expect(script).toContain(`'/it'\\''s'`)

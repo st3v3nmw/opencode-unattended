@@ -94,6 +94,7 @@ export function withHolders(listed: readonly Entry[], policy: readonly Entry[]):
 /**
  * Runs the shell in bubblewrap. Each option goes in front of the last, so entries are written deepest first. Paths that don't exist are skipped.
  * When `/` is denied the root starts empty and only what the entries open is bound into it.
+ * A denied path that is a symbolic link is masked where it leads, since bubblewrap cannot mount over a link whose target is not yet in the new root.
  * A command gets its own process IDs and a /proc of its own, so it cannot see or read the environment of OpenCode or anything else of yours.
  */
 export function bwrapScript(shell: string, entries: readonly Entry[], drop: readonly string[] = [], network: Network = "allow"): string {
@@ -105,7 +106,10 @@ export function bwrapScript(shell: string, entries: readonly Entry[], drop: read
     .reverse()
     .flatMap(({ entry: { path, level }, at }) => {
       const p = POSIX_QUOTE(path)
-      if (level === "deny") return open(at, path) ? [`if [ -d ${p} ]; then set -- --tmpfs ${p} "$@"; elif [ -e ${p} ]; then set -- --ro-bind /dev/null ${p} "$@"; fi`] : []
+      if (level === "deny") {
+        const mask = (target: string) => `if [ -d ${target} ]; then set -- --tmpfs ${target} "$@"; elif [ -e ${target} ]; then set -- --ro-bind /dev/null ${target} "$@"; fi`
+        return open(at, path) ? [`if [ -L ${p} ]; then t=$(readlink -f ${p}); ${mask('"$t"')}; else ${mask(p)}; fi`] : []
+      }
       const bind = level === "read-only" ? "--ro-bind" : within(path, "/dev") ? "--dev-bind" : "--bind"
       return [`if [ -e ${p} ]; then set -- ${bind} ${p} ${p} "$@"; fi`]
     })
