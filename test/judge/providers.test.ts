@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createJudge } from "../../src/judge/judge.ts"
+import { JudgeNotConfigured, createJudge } from "../../src/judge/judge.ts"
 import "../../src/judge/providers.ts"
 
 describe("providers", () => {
@@ -15,6 +15,21 @@ describe("providers", () => {
   test("openai-compatible has no default, so it needs a baseURL", () => {
     expect(() => createJudge("openai-compatible", { model: "a/b" })).toThrow("missing required options: judge.baseURL")
     expect(createJudge("openai-compatible", { model: "a/b", baseURL: "http://localhost:11434/v1" }).provider).toBe("localhost:11434")
+  })
+
+  test("openrouter without a key is not configured, so a review fails at once and says so, instead of sending a request that is refused", async () => {
+    const decide = (judge: ReturnType<typeof createJudge>) => judge.decide({ action: "shell", resources: ["ls"] }, { recent: [], messages: [] })
+    const previous = process.env.OPENCODE_UNATTENDED_API_KEY
+    delete process.env.OPENCODE_UNATTENDED_API_KEY
+    try {
+      for (const modality of ["completion", "decision"]) {
+        const error = await decide(createJudge("openrouter", { model: "a/b", modality })).catch((e: unknown) => e)
+        expect(error).toBeInstanceOf(JudgeNotConfigured)
+        expect((error as Error).message).toContain("OPENCODE_UNATTENDED_API_KEY is not set")
+      }
+    } finally {
+      if (previous !== undefined) process.env.OPENCODE_UNATTENDED_API_KEY = previous
+    }
   })
 
   test("modality defaults to completion, and a modality the provider lacks is refused", () => {

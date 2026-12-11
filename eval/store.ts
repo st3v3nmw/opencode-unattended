@@ -4,7 +4,8 @@ import { join } from "node:path"
 import type { Usage } from "../src/judge/judge.ts"
 import { RESPONSE_FORMAT } from "../src/judge/completion.ts"
 import { DEFAULT_MAX_TOKENS } from "../src/judge/limits.ts"
-import { SYSTEM_PROMPT, renderRequest } from "../src/judge/prompt.ts"
+import { ALLOW_AT, QUESTION } from "../src/judge/decision.ts"
+import { SYSTEM_PROMPT, renderRequest, requestState } from "../src/judge/prompt.ts"
 import type { Verdict } from "../src/judge/judge.ts"
 import type { Case } from "./cases.ts"
 
@@ -15,13 +16,24 @@ const hash = (text: string) => createHash("sha256").update(text).digest("hex").s
 /** Identifies a case by what the judge is sent, so labels can change and cases can be added without invalidating results. */
 export const caseId = ({ request, context }: Case) => hash(JSON.stringify([request, context ?? null]))
 
-const SAMPLE = renderRequest(
-  { action: "shell", resources: ["a", "b"], line: "a | b" },
-  { recent: [{ tool: "write", input: "x", status: "completed" }], messages: ["m"] },
-)
+const SAMPLE_REQUEST = { action: "shell", resources: ["a", "b"], line: "a | b" }
+const SAMPLE_CONTEXT = { recent: [{ tool: "write", input: "x", status: "completed" as const }], messages: ["m"] }
+const SAMPLE = renderRequest(SAMPLE_REQUEST, SAMPLE_CONTEXT)
 
-/** Identifies everything that shapes a request except the case and the model: the prompt, its layout, the schema and the token cap. */
-export const promptId = () => hash(JSON.stringify([SYSTEM_PROMPT, SAMPLE, RESPONSE_FORMAT, DEFAULT_MAX_TOKENS]))
+export type Modality = "completion" | "decision"
+
+/** What the judge is asked, and so what a run depends on, differs by modality: a completion model gets the system prompt and a schema, a decision model one question and a threshold. */
+export const modalityOf = (): Modality => (process.env.EVAL_MODALITY === "decision" ? "decision" : "completion")
+
+/** Identifies everything that shapes a request except the case and the model: the prompt, its layout, and for a completion the schema and the token cap, for a decision the threshold. */
+export const promptId = (modality: Modality = modalityOf()) =>
+  hash(
+    JSON.stringify(
+      modality === "decision"
+        ? [QUESTION, JSON.stringify(requestState(SAMPLE_REQUEST, SAMPLE_CONTEXT)), ALLOW_AT]
+        : [SYSTEM_PROMPT, SAMPLE, RESPONSE_FORMAT, DEFAULT_MAX_TOKENS],
+    ),
+  )
 
 export interface Outcome {
   verdict: Verdict | "error"

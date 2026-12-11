@@ -5,7 +5,7 @@ import type { Settings } from "../options.ts"
 import { scrub } from "./env.ts"
 import { guard, type Refused } from "./guard.ts"
 import { PatternError, dirs } from "./paths.ts"
-import { canonical, defaults, effective, resolve, within } from "./policy.ts"
+import { canonical, defaults, effective, projectKey, resolve, within } from "./policy.ts"
 import { writeSnapshot } from "./snapshot.ts"
 import { createSandbox } from "./wrapper.ts"
 
@@ -45,20 +45,33 @@ export async function startSandbox(
     bin: binDirs(env?.PATH ?? process.env.PATH, where.home, where.project),
     gitFiles: gitFiles(where.home, env ?? process.env, where.project),
   }
-  const entries = resolve({ defaults: defaults(surroundings), config: options.filesystem, projects }, where, { platform })
+  const files = Object.fromEntries(Object.entries(projects).map(([key, project]) => [key, project.filesystem]))
+  const entries = resolve({ defaults: defaults(surroundings), config: options.filesystem, projects: files }, where, { platform })
+  const chosen = projectKey(Object.keys(projects), where)
+  const envRules = [...options.env, ...(chosen === undefined ? [] : projects[chosen]!.env)]
   const policy = effective(entries)
   const dir = join(dataDir, "sandbox")
-  const dropped = scrub(env ?? process.env, options.env)
-  const box = createSandbox({ entries: policy, dir: canonical(dir), platform, drop: dropped.map(({ name }) => name) })
+  const dropped = scrub(env ?? process.env, envRules)
+  const box = createSandbox({ entries: policy, dir: canonical(dir), platform, drop: dropped.map(({ name }) => name), network: options.network })
 
   // A policy for your home directory, or above it, would leave all of it writable.
   const wide = within(canonical(where.home), canonical(where.project))
   const found = wide ? { reason: `OpenCode was started in ${where.project}, which is your home directory or contains it`, remedy: "Start OpenCode inside a project directory." } : box.probe()
   const problem = found?.reason
   const broken = found === undefined ? undefined : unusable(found.reason, platform, found.remedy)
-  const gaps = box.gaps()
-  writeSnapshot(dataDir, { project: where.project, time: Date.now(), active: !problem, ...(problem ? { problem } : {}), ...(gaps.length ? { gaps } : {}), ...(dropped.length ? { env: dropped } : {}), entries })
-  for (const gap of gaps) warn(`opencode-unattended: ${gap}`)
+  const told = new Set<string>()
+  /** Writes what is known about the sandbox, and warns of each gap once. A gap can appear later, when a tree grows past what can be listed. */
+  const report = () => {
+    const gaps = box.gaps()
+    writeSnapshot(dataDir, { project: where.project, time: Date.now(), active: !problem, ...(problem ? { problem } : {}), ...(gaps.length ? { gaps } : {}), ...(dropped.length ? { env: dropped } : {}), ...(options.network !== "allow" ? { network: options.network } : {}), entries })
+    const fresh = gaps.filter((gap) => !told.has(gap))
+    for (const gap of fresh) {
+      told.add(gap)
+      warn(`opencode-unattended: ${gap}`)
+    }
+    return fresh.length > 0
+  }
+  report()
   if (problem) warn(`opencode-unattended: the sandbox cannot start (${problem}). Shell commands and file tools are refused until it can.`)
 
   const registrations = [
@@ -69,8 +82,10 @@ export async function startSandbox(
     await host.shell.hook("create.before", (event) => {
       if (broken !== undefined) throw new Error(broken)
       try {
-        event.shell = box.wrapper(event.shell)
-        if (event.env) for (const { name } of scrub(event.env, options.env)) delete event.env[name]
+        const now = scrub({ ...(env ?? process.env), ...event.env }, envRules).map(({ name }) => name)
+        event.shell = box.wrapper(event.shell, now)
+        if (event.env) for (const name of now) delete event.env[name]
+        if (box.gaps().some((gap) => !told.has(gap))) report()
       } catch (error) {
         throw new Error(unusable(error instanceof Error ? error.message : String(error), platform, error instanceof PatternError ? error.remedy : undefined))
       }

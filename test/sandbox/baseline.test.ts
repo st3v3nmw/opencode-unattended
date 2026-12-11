@@ -39,6 +39,27 @@ describe.skipIf(process.platform !== "darwin")("on macOS, with the default polic
     expect(result.stdout.trim()).toBe("[][fine]")
   })
 
+  test("deny keeps a command off the network, even this machine's, and loopback leaves only this machine's", async () => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("served") })
+    try {
+      const where = dirs(main, { env: {}, home: join(root, "home"), temp: join(root, "scratch"), plugin: dataDir })
+      const entries = effective(resolve({ defaults: defaults({ git: gitDirs(main) }) }, where))
+      const reach = async (network: "allow" | "deny" | "loopback", url: string) => {
+        const box = createSandbox({ entries, dir: join(dataDir, "sandbox"), network })
+        const child = Bun.spawn([box.wrapper("/bin/zsh"), "-c", `/usr/bin/curl -s -m 3 ${url}`], { cwd: main, stdout: "pipe", stderr: "ignore" })
+        const [out] = await Promise.all([new Response(child.stdout).text(), child.exited])
+        return out
+      }
+      const local = `http://127.0.0.1:${server.port}/`
+      expect(await reach("allow", local)).toBe("served")
+      expect(await reach("deny", local)).toBe("")
+      expect(await reach("loopback", local)).toBe("served")
+      expect(await reach("loopback", "http://example.com/")).toBe("")
+    } finally {
+      server.stop(true)
+    }
+  })
+
   const committing = (message: string) => `git -c commit.gpgsign=false -c user.name=t -c user.email=t@example.com commit -qm ${message}`
 
   test("the project can be read, and writes land in the project and the scratch directory only", () => {

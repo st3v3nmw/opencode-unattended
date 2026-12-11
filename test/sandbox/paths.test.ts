@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { PatternError, escape, expand, matches, seatbeltPattern, split, unescape, wild, type Glob, dirs, expandKey, expandPath, plainPath, unknownVariables } from "../../src/sandbox/paths.ts"
+import { PatternError, escape, expand, matches, seatbeltPattern, size, split, unescape, wild, type Glob, dirs, expandKey, expandPath, plainPath, unknownVariables } from "../../src/sandbox/paths.ts"
 
 const glob = (text: string, insensitive = false): Glob => ({ ...split(text), insensitive })
 
@@ -60,6 +60,13 @@ describe("matches", () => {
     expect(matches(glob("/a/*/hooks"), "/a/x/hooks/pre-commit")).toBe(true)
   })
 
+  test("on macOS the fixed part of a pattern matches whatever the case, so a path that does not exist yet is caught too", () => {
+    expect(matches(glob("/Work/App/**/.env", true), "/work/app/sub/.ENV")).toBe(true)
+    expect(matches(glob("/Work/App/**/.env", true), "/WORK/APP/.env")).toBe(true)
+    expect(matches(glob("/Work/App/**/.env", true), "/work/apple/.env")).toBe(false)
+    expect(matches(glob("/Work/App/**/.env"), "/work/app/.env")).toBe(false)
+  })
+
   test("case matters unless the glob says it does not", () => {
     expect(matches(glob("/a/**/.env"), "/a/.ENV")).toBe(false)
     expect(matches(glob("/a/**/.env", true), "/a/.ENV")).toBe(true)
@@ -67,6 +74,15 @@ describe("matches", () => {
 })
 
 describe("size", () => {
+  test("a ** names no segment, since it matches none as readily as any", () => {
+    expect(size(glob("/a/**/.env"))).toEqual({ segments: 2, plain: 2 })
+    expect(size(glob("/a/b/**/c/**/d"))).toEqual({ segments: 4, plain: 4 })
+  })
+
+  test("a wildcard in a segment still names it, and is not plain", () => {
+    expect(size(glob("/a/*/hooks"))).toEqual({ segments: 3, plain: 2 })
+    expect(size(glob("/a/id_*"))).toEqual({ segments: 2, plain: 1 })
+  })
 })
 
 describe("seatbeltPattern", () => {
@@ -107,6 +123,18 @@ describe("expand", () => {
     expect(at("proj/**/hooks")).toEqual([join(root, "proj/modules/one/hooks"), join(root, "proj/modules/one/modules/two/hooks")])
     expect(at("proj/worktrees/*/config.worktree")).toEqual([join(root, "proj/worktrees/a/config.worktree"), join(root, "proj/worktrees/b/config.worktree")])
     expect(at("proj/nothing/**/x")).toEqual([])
+  })
+
+  test("a link that matches is listed, so what it points to can be masked, and a link to a directory is not entered", () => {
+    make("lnk/real/secret", "s")
+    make("lnk/dir/.env", "d")
+    symlinkSync(join(root, "lnk/real/secret"), join(root, "lnk/.env"))
+    symlinkSync(join(root, "lnk/dir"), join(root, "lnk/dirlink"))
+    symlinkSync(join(root, "lnk/dir"), join(root, "lnk/dir.env"))
+    const at = (text: string) => expand({ ...split(join(root, text)), insensitive: false })
+    expect(at("lnk/**/.env")).toEqual([join(root, "lnk/.env"), join(root, "lnk/dir/.env")])
+    expect(at("lnk/*.env")).toEqual([join(root, "lnk/.env"), join(root, "lnk/dir.env")])
+    expect(at("lnk/.env")).toEqual([join(root, "lnk/.env")])
   })
 
   test("a ** goes only as deep as the limit says, counted from the fixed part of the pattern", () => {

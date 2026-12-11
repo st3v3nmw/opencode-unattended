@@ -1,4 +1,4 @@
-import { JudgeUnavailable } from "./judge.ts"
+import { JudgeNotConfigured, JudgeUnavailable } from "./judge.ts"
 import { FIRST_WAIT_MS, LONGEST_WAIT_MS, RETRY_FOR_MS } from "./limits.ts"
 
 export function hostOf(baseURL: string): string | undefined {
@@ -11,15 +11,22 @@ export function hostOf(baseURL: string): string | undefined {
 
 export const API_KEY_ENV = "OPENCODE_UNATTENDED_API_KEY"
 
+/** The key from the environment. A server on this machine may need none, but a hosted provider answers 401 without one, and that is better said at once. */
+export function apiKeyFrom(env: Record<string, string | undefined>, required: boolean, baseURL: string): string | undefined {
+  const key = env[API_KEY_ENV]?.trim()
+  if (required && !key) throw new JudgeNotConfigured(`${API_KEY_ENV} is not set, and ${hostOf(baseURL) ?? "the judge"} needs an API key`)
+  return key || undefined
+}
+
 /** Failures worth another try: the service is limited or struggling, not the request being wrong. */
 const transient = (status: number) => status === 429 || status >= 500
 
-function retryAfterMs(header: string | null): number | undefined {
+function retryAfterMs(header: string | null, now: number): number | undefined {
   if (!header?.trim()) return undefined
   const seconds = Number(header)
   if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000)
   const date = Date.parse(header)
-  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now())
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now)
 }
 
 export const sleep = (ms: number, signal?: AbortSignal) =>
@@ -56,27 +63,38 @@ export function nextWait(attempt: number, remainingMs: number, retryAfterMs?: nu
   return Math.min(Math.max(wait, FIRST_WAIT_MS), remainingMs)
 }
 
-/** Retries a limited or struggling service until `retryForMs` has passed. The last attempt starts a full timeout before then. Rejects with JudgeUnavailable once the time is spent. */
-export async function post(options: PostOptions): Promise<Response> {
+/** Retries a limited or struggling service until `retryForMs` has passed, and returns the JSON of the first good reply. The last attempt starts a full timeout before then. Reading the reply is part of the attempt, so a connection that drops halfway is tried again. Rejects with JudgeUnavailable once the time is spent, and with a plain error for a reply that is no use however often it is asked for. */
+export async function post(options: PostOptions): Promise<unknown> {
   const { signal } = options
   const lastStart = options.now() + (options.retryForMs ?? RETRY_FOR_MS) - options.timeoutMs
-  let response: Response
   for (let attempt = 0; ; attempt++) {
     const timeout = AbortSignal.timeout(options.timeoutMs)
     let failure: string
     let retryAfter: number | undefined
     try {
-      response = await options.fetch(options.url, {
+      const response = await options.fetch(options.url, {
         method: "POST",
         headers: options.headers,
         body: options.body,
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       })
-      if (!transient(response.status)) break
-      failure = `judge HTTP ${response.status}`
-      retryAfter = retryAfterMs(response.headers.get("retry-after"))
-      await response.body?.cancel()
+      if (transient(response.status)) {
+        failure = `judge HTTP ${response.status}`
+        retryAfter = retryAfterMs(response.headers.get("retry-after"), options.now())
+        await response.body?.cancel()
+      } else if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        throw new Refused(`judge HTTP ${response.status}`)
+      } else {
+        const text = await response.text()
+        try {
+          return JSON.parse(text)
+        } catch {
+          throw new Refused("judge replied with something that is not JSON")
+        }
+      }
     } catch (error) {
+      if (error instanceof Refused) throw error
       if (signal?.aborted) throw error
       failure = timeout.aborted ? `judge timed out after ${options.timeoutMs / 1000}s` : `judge unreachable: ${error instanceof Error ? error.message : String(error)}`
     }
@@ -86,5 +104,7 @@ export async function post(options: PostOptions): Promise<Response> {
     }
     await options.sleep(wait, signal)
   }
-  return response
 }
+
+/** A failure that asking again would not change. */
+class Refused extends Error {}

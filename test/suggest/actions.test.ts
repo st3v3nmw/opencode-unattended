@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import type { AuditEntry } from "../../src/audit/audit.ts"
+import { sanitize, type AuditEntry } from "../../src/audit/audit.ts"
 import type { ActionRule, ShellRule } from "../../src/suggest/rules.ts"
 import { formatSuggestions } from "../../src/suggest/suggest.ts"
-import { reviewedCounts, reviewedSessions, shellResolver, suggestAll, suggestWebfetch, withoutUnresolved } from "../../src/suggest/actions.ts"
+import { probeShell, reviewedCounts, reviewedSessions, shellResolver, suggestAll, suggestWebfetch, withoutUnresolved } from "../../src/suggest/actions.ts"
 
 let n = 0
 const judged = (action: string, effect: AuditEntry["effect"], ...resources: string[]): AuditEntry => ({
@@ -31,6 +31,13 @@ describe("suggestWebfetch", () => {
       historyRuns: 0,
       examples: ["https://docs.example.com/a", "https://docs.example.com/b"],
     })
+  })
+
+  test("withholds an origin whose requests carried a query or credentials, as the audit log records them", () => {
+    const logged = (url: string) => fetched(url).map(sanitize)
+    expect(patterns([...logged("https://q.example.com/a?token=1"), ...logged("https://q.example.com/b")])).toEqual([])
+    expect(patterns(logged("https://u:p@c.example.com/a"))).toEqual([])
+    expect(patterns(logged("https://ok.example.com/a#frag"))).toEqual(["https://ok.example.com/*"])
   })
 
   test("needs at least three allows", () => {
@@ -187,6 +194,13 @@ describe("formatSuggestions with several actions", () => {
       ["PATTERN", "% OF JUDGED", "% OF SESSIONS", "EXAMPLE"],
       ["https://docs.example.com/*", "100.0%", "100.0%", "https://docs.example.com/a"],
     ])
+  })
+})
+
+describe("probeShell", () => {
+  test("keeps a POSIX shell, by any path, and uses sh for one that has no command -v or $1", () => {
+    for (const shell of ["sh", "/bin/bash", "/opt/homebrew/bin/zsh", "/usr/bin/dash", "ksh", "/bin/ash"]) expect(probeShell(shell)).toBe(shell)
+    for (const shell of ["/usr/bin/fish", "/bin/csh", "/bin/tcsh", "/usr/bin/nu", undefined, ""]) expect(probeShell(shell)).toBe("sh")
   })
 })
 

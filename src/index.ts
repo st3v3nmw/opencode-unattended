@@ -1,10 +1,10 @@
 import { Plugin } from "@opencode/plugin"
-import { createApprover } from "./approver.ts"
+import { createApprover, type ReviewContext } from "./approver.ts"
 import { createWriter, prune, readEntries, type ApproverEntry } from "./audit/audit.ts"
 import { recentCommands } from "./suggest/history.ts"
 import { createJudge, type Judge, type Request } from "./judge/judge.ts"
 import "./judge/providers.ts"
-import { lastUserMessages, recentToolCalls } from "./judge/context.ts"
+import { lastUserMessages, recentToolCalls, userTurns } from "./judge/context.ts"
 import { MAX_TRACKED, RECENT_TOOL_CALLS, RECENT_TOOL_CALL_CHARS, USER_MESSAGES, USER_MESSAGE_CHARS } from "./judge/limits.ts"
 
 import { parseOptions, type Settings } from "./options.ts"
@@ -18,7 +18,7 @@ export default Plugin.define({
     let settings: Settings
     let judge: Judge
     try {
-      settings = parseOptions(ctx.options)
+      settings = parseOptions(ctx.options, ctx.location.directory)
       judge = createJudge(settings.provider, settings.judge)
     } catch (error) {
       throw new Error(`opencode-unattended: ${error instanceof Error ? error.message : String(error)}`)
@@ -42,10 +42,13 @@ export default Plugin.define({
     sandboxed = sandbox?.active ?? false
 
     const approver = createApprover({ judge, audit, stopAfter })
+    /** Ends a review that is waiting out an outage when the plugin is disposed, instead of leaving it to run for half an hour. */
+    const stopped = new AbortController()
 
     const lines = new Map<string, string>()
     /** Calls the evaluate hook has seen, so a denial it made isn't counted again as your config's. */
     const evaluated = new Map<string, true>()
+    const seen = (id: string, action: string, resources: readonly string[]) => JSON.stringify([id, action, resources])
     const remember = <T>(map: Map<string, T>, id: string, value: T) => {
       map.set(id, value)
       if (map.size > MAX_TRACKED) map.delete(map.keys().next().value!)
@@ -53,7 +56,7 @@ export default Plugin.define({
     const registrations: { dispose: () => Promise<void> }[] = [
       ...(sandbox?.registrations ?? []),
       await ctx.permission.hook("evaluate", async (event) => {
-        if (event.source) remember(evaluated, `${event.source.id} ${event.action}`, true)
+        if (event.source) remember(evaluated, seen(event.source.id, event.action, event.resources), true)
         if (event.effect !== "ask") {
           audit?.({
             time: Date.now(),
@@ -66,14 +69,15 @@ export default Plugin.define({
           return
         }
         const line = event.action === "shell" && event.source ? lines.get(event.source.id) : undefined
-        const context = await ctx.session.context({ sessionID: event.sessionID }).then(
+        const context: ReviewContext = await ctx.session.context({ sessionID: event.sessionID }).then(
           (all) => ({
             messages: lastUserMessages(all, USER_MESSAGES, USER_MESSAGE_CHARS),
             recent: recentToolCalls(all, event.source?.id, RECENT_TOOL_CALLS, RECENT_TOOL_CALL_CHARS),
+            turn: userTurns(all),
           }),
-          () => ({ messages: [], recent: [] }),
+          () => ({ messages: [], recent: [], unread: true }),
         )
-        const review = await approver.review(event.sessionID, { action: event.action, resources: event.resources, line }, context)
+        const review = await approver.review(event.sessionID, { action: event.action, resources: event.resources, line }, context, stopped.signal)
         event.effect = review.decision
         if (review.message) event.message = review.message
       }),
@@ -81,7 +85,7 @@ export default Plugin.define({
       await ctx.tool.hook("execute.after", (event) => {
         if (event.status !== "error") return
         const blocked = blockedBy(event.error)
-        if (!blocked || evaluated.has(`${event.id} ${blocked.permission}`)) return
+        if (!blocked || evaluated.has(seen(event.id, blocked.permission, blocked.resources))) return
         audit?.({ time: Date.now(), sessionID: event.sessionID, action: blocked.permission, resources: blocked.resources, effect: "deny", by: "config" })
       }),
       await ctx.tool.hook("execute.before", (event) => {
@@ -103,6 +107,7 @@ export default Plugin.define({
     }
 
     return async () => {
+      stopped.abort(new Error("opencode-unattended was disposed"))
       await Promise.all(registrations.map((r) => r.dispose()))
     }
   },

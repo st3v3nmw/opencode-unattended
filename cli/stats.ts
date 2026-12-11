@@ -1,4 +1,5 @@
 import { DEFAULT_DATA_DIR, readEntries } from "../src/audit/audit.ts"
+import { parseArgs, wantsHelp } from "./args.ts"
 import { byJudge, formatActions, formatJudges, formatMonthly, monthly, parseWhen, summarize, top } from "../src/audit/stats.ts"
 
 const USAGE = `usage: opencode-unattended stats [--since 180d] [--until DATE] [--project TEXT] [--top ask|deny|error] [--limit N] [--data-dir PATH]
@@ -11,16 +12,14 @@ const USAGE = `usage: opencode-unattended stats [--since 180d] [--until DATE] [-
   --data-dir data directory (default ${DEFAULT_DATA_DIR})`
 
 const args = process.argv.slice(2)
-if (args.includes("--help") || args.includes("-h")) {
+if (wantsHelp(args)) {
   console.log(USAGE)
   process.exit(0)
 }
-const option = (name: string) => {
-  const i = args.indexOf(name)
-  return i === -1 ? undefined : args[i + 1]
-}
 
 try {
+  const parsed = parseArgs(args, { values: ["--since", "--until", "--project", "--top", "--limit", "--data-dir"] })
+  const option = parsed.value
   const now = Date.now()
   const dir = option("--data-dir") ?? DEFAULT_DATA_DIR
   const project = option("--project")

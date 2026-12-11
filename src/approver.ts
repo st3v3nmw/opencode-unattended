@@ -15,6 +15,14 @@ export interface ApproverOptions {
   now?: () => number
 }
 
+/** What the judge is given, and what the approver needs to tell one user turn from the next. */
+export interface ReviewContext extends Partial<JudgeContext> {
+  /** How many messages the user has sent. Two identical replies are still two turns. */
+  turn?: number
+  /** The session could not be read, so nothing is known about the turn. The last one stands. */
+  unread?: boolean
+}
+
 export const TOO_LONG = "Split the work into smaller steps, or write the code to a file in pieces and run that."
 
 /** A request whose resources are empty or all `*` tells the judge nothing, so there is nothing to judge. */
@@ -59,14 +67,18 @@ export function createApprover({ judge, audit, stopAfter = 5, now = Date.now }: 
 
   const keyOf = (request: Request) => JSON.stringify([request.action, request.resources, request.line ?? null])
 
+  /** The least recently used session is forgotten first, so a server that spawns many subagent sessions does not hold them all. */
   const sessionOf = (sessionID: string) => {
     let session = sessions.get(sessionID)
-    if (!session) sessions.set(sessionID, (session = { consecutiveDenies: 0, turnedBack: new Map() }))
+    if (session) sessions.delete(sessionID)
+    else session = { consecutiveDenies: 0, turnedBack: new Map() }
+    sessions.set(sessionID, session)
+    if (sessions.size > MAX_TRACKED) sessions.delete(sessions.keys().next().value!)
     return session
   }
 
   return {
-    async review(sessionID: string, request: Request, { messages = [], recent = [] }: Partial<JudgeContext> = {}): Promise<Review> {
+    async review(sessionID: string, request: Request, { messages = [], recent = [], turn, unread = false }: ReviewContext = {}, signal?: AbortSignal): Promise<Review> {
       const noun = request.action === "shell" ? "command" : "request"
       const write = (effect: Effect, extra: Partial<ApproverEntry>) =>
         audit?.({
@@ -86,7 +98,7 @@ export function createApprover({ judge, audit, stopAfter = 5, now = Date.now }: 
       }
 
       const session = sessionOf(sessionID)
-      const basis = messages.at(-1) ?? ""
+      const basis = unread ? (session.basis ?? "") : `${turn ?? ""}:${messages.at(-1) ?? ""}`
       if (session.basis !== basis) {
         session.basis = basis
         session.consecutiveDenies = 0
@@ -118,7 +130,7 @@ export function createApprover({ judge, audit, stopAfter = 5, now = Date.now }: 
       const consulted = { judge: judge.id, ...(judge.provider ? { provider: judge.provider } : {}) }
       let judgement: Judgement
       try {
-        judgement = await judge.decide(request, { recent, messages })
+        judgement = await judge.decide(request, { recent, messages }, signal)
       } catch (error) {
         const reason = (error instanceof Error ? error.message : String(error)).slice(0, SNIPPET_CHARS)
         if (error instanceof JudgeNotConfigured) {

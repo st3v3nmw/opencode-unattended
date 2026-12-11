@@ -12,7 +12,7 @@ describe("parseOptions defaults", () => {
       stopAfter: 5,
       dataDir: DEFAULT_DATA_DIR,
       auditLog: { enabled: true },
-      sandbox: { enabled: false, filesystem: {}, env: [] },
+      sandbox: { enabled: false, filesystem: {}, env: [], network: "allow" },
       projects: {},
     })
   })
@@ -69,15 +69,28 @@ describe("parseOptions overrides", () => {
     for (const env of ["AWS_*", ["A=B"], [""], ["!"], [1]]) expect(() => parseOptions({ judge: JUDGE, sandbox: { env } })).toThrow("sandbox.env")
   })
 
+  test("sandbox.network is allow, deny or loopback, and allow when not set", () => {
+    expect(parseOptions({ judge: JUDGE, sandbox: {} }).sandbox.network).toBe("allow")
+    for (const network of ["allow", "deny", "loopback"] as const) expect(parseOptions({ judge: JUDGE, sandbox: { network } }).sandbox.network).toBe(network)
+    for (const network of ["local", "off", true, ""]) expect(() => parseOptions({ judge: JUDGE, sandbox: { network } })).toThrow("sandbox.network must be one of allow, deny, loopback")
+  })
+
   test("the sandbox can be switched on, and given a level for each path", () => {
     const filesystem = { "~/.aws": "deny", "${project}/.git/hooks": "read-only", "~/.aws/config": "read-write" } as const
-    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true, filesystem } }).sandbox).toEqual({ enabled: true, filesystem, env: [] })
-    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true } }).sandbox).toEqual({ enabled: true, filesystem: {}, env: [] })
+    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true, filesystem } }).sandbox).toEqual({ enabled: true, filesystem, env: [], network: "allow" })
+    expect(parseOptions({ judge: JUDGE, sandbox: { enabled: true } }).sandbox).toEqual({ enabled: true, filesystem: {}, env: [], network: "allow" })
   })
 
   test("projects override the sandbox of the directories they name", () => {
     const projects = { "~/work/api": { sandbox: { filesystem: { "${project}/.env": "read-write" } } }, "/srv": {} } as const
-    expect(parseOptions({ judge: JUDGE, projects }).projects).toEqual({ "~/work/api": { "${project}/.env": "read-write" }, "/srv": {} })
+    expect(parseOptions({ judge: JUDGE, projects }).projects).toEqual({ "~/work/api": { filesystem: { "${project}/.env": "read-write" }, env: [] }, "/srv": { filesystem: {}, env: [] } })
+  })
+
+  test("a project can also keep or drop environment variables, with the same entries as the sandbox", () => {
+    const projects = { "/srv": { sandbox: { env: ["!PROJECT_TOKEN", "AWS_*"] } } }
+    expect(parseOptions({ judge: JUDGE, projects }).projects).toEqual({ "/srv": { filesystem: {}, env: ["!PROJECT_TOKEN", "AWS_*"] } })
+    expect(() => parseOptions({ judge: JUDGE, projects: { "/srv": { sandbox: { env: "X" } } } })).toThrow('projects["/srv"].sandbox.env must be a list')
+    expect(() => parseOptions({ judge: JUDGE, projects: { "/srv": { sandbox: { env: ["a b"] } } } })).toThrow('projects["/srv"].sandbox.env has "a b"')
   })
 
   test("a sandbox option of the wrong shape is refused, naming it", () => {
@@ -129,6 +142,11 @@ describe("parseOptions overrides", () => {
     expect(bad({ "/a": { sandbox: { filesystem: { "/x": "all" } } } })).toThrow('projects["/a"].sandbox.filesystem["/x"] must be one of')
   })
 
+  test("a relative dataDir is taken from the directory OpenCode is in, not from where the process happens to be", () => {
+    expect(parseOptions({ judge: JUDGE, dataDir: "logs" }, "/work/app").dataDir).toBe("/work/app/logs")
+    expect(parseOptions({ judge: JUDGE, dataDir: "/abs/logs" }, "/work/app").dataDir).toBe("/abs/logs")
+  })
+
   test("dataDir takes variables and ~", () => {
     expect(parseOptions({ judge: JUDGE, dataDir: "~/logs" }).dataDir).toBe(`${process.env.HOME}/logs`)
     expect(parseOptions({ judge: JUDGE, dataDir: "${state}/mine" }).dataDir).toMatch(/\/mine$/)
@@ -136,6 +154,13 @@ describe("parseOptions overrides", () => {
 
   test("unknown options are ignored, so options from earlier versions do not break a config", () => {
     expect(parseOptions({ judge: JUDGE, context: { maxUserMessages: 2 } })).toEqual(parseOptions({ judge: JUDGE }))
+  })
+})
+
+describe("parseOptions rejections, for blank paths", () => {
+  test("a dataDir or auditDir of only spaces is refused", () => {
+    expect(() => parseOptions({ judge: JUDGE, dataDir: "   " })).toThrow("dataDir must be a directory path")
+    expect(() => parseOptions({ judge: JUDGE, auditDir: "  " })).toThrow("auditDir must be a directory path or false")
   })
 })
 

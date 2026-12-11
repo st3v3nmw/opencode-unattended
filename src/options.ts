@@ -2,6 +2,7 @@ import { DEFAULT_DATA_DIR } from "./audit/audit.ts"
 import type { JudgeOptions } from "./judge/judge.ts"
 import { LEVELS, type Files } from "./sandbox/policy.ts"
 import { ENTRY } from "./sandbox/env.ts"
+import { NETWORKS, type Network } from "./sandbox/wrapper.ts"
 import { dirs, expandPath, unknownVariables } from "./sandbox/paths.ts"
 
 export interface Settings {
@@ -16,8 +17,9 @@ export interface Settings {
     filesystem: Files
     /** Names or patterns of variables commands do not inherit, and `!NAME` for ones kept despite the defaults. */
     env: string[]
+    network: Network
   }
-  projects: Record<string, Files>
+  projects: Record<string, { filesystem: Files; env: string[] }>
 }
 
 type Raw = Readonly<Record<string, unknown>>
@@ -46,7 +48,7 @@ function only(value: Raw, name: string, known: readonly string[], hints: Readonl
 
 const RENAMED = { files: "files is now filesystem, a map from a path to deny, read-only or read-write" }
 
-function filesystem(value: unknown, name: string, { project }: { project: boolean }): Files {
+function filesystem(value: unknown, name: string): Files {
   if (value === undefined) return {}
   if (!isRecord(value)) throw new Error(`${name} must be an object from a path to ${LEVELS.join(", ")}`)
   for (const [path, level] of Object.entries(value)) {
@@ -54,7 +56,6 @@ function filesystem(value: unknown, name: string, { project }: { project: boolea
     const unknown = unknownVariables(path)
     if (unknown.length) throw new Error(`${name}: unknown variable \${${unknown[0]}} in "${path}"`)
     if (path.split("/").some((segment) => segment.includes("**") && segment !== "**")) throw new Error(`${name}: "${path}" uses ** inside a name, and ** must be a whole segment, as in "${"${project}"}/**/.env"`)
-    if (!project && path.includes("${project}")) throw new Error(`${name}: "${path}" cannot use \${project}, which is what picks the project`)
     if (!LEVELS.includes(level as never)) throw new Error(`${name}["${path}"] must be one of ${LEVELS.join(", ")}`)
   }
   return value as Files
@@ -63,22 +64,29 @@ function filesystem(value: unknown, name: string, { project }: { project: boolea
 function parseSandbox(raw: unknown): Settings["sandbox"] {
   if (raw !== undefined && !isRecord(raw)) throw new Error('sandbox must be an object such as { "enabled": true }')
   const value = raw ?? {}
-  only(value, "sandbox", ["enabled", "filesystem", "env"], {
+  only(value, "sandbox", ["enabled", "filesystem", "env", "network"], {
     ...RENAMED,
     required: "there is no such option, because a sandbox that can't start now always stops the session and says why",
   })
   return {
     enabled: flag(value.enabled, "sandbox.enabled"),
-    filesystem: filesystem(value.filesystem, "sandbox.filesystem", { project: true }),
+    filesystem: filesystem(value.filesystem, "sandbox.filesystem"),
     env: envEntries(value.env),
+    network: network(value.network),
   }
 }
 
-function envEntries(value: unknown): string[] {
+function network(value: unknown): Network {
+  if (value === undefined) return "allow"
+  if (!NETWORKS.includes(value as Network)) throw new Error(`sandbox.network must be one of ${NETWORKS.join(", ")}`)
+  return value as Network
+}
+
+function envEntries(value: unknown, name = "sandbox.env"): string[] {
   if (value === undefined) return []
-  if (!Array.isArray(value)) throw new Error('sandbox.env must be a list of names, such as ["AWS_*", "!SSH_AUTH_SOCK"]')
+  if (!Array.isArray(value)) throw new Error(`${name} must be a list of names, such as ["AWS_*", "!SSH_AUTH_SOCK"]`)
   for (const entry of value) {
-    if (typeof entry !== "string" || !ENTRY.test(entry)) throw new Error(`sandbox.env has "${String(entry)}", which must be a name or a pattern with *, with ! in front to keep it`)
+    if (typeof entry !== "string" || !ENTRY.test(entry)) throw new Error(`${name} has "${String(entry)}", which must be a name or a pattern with *, with ! in front to keep it`)
   }
   return value as string[]
 }
@@ -96,13 +104,15 @@ function parseProjects(raw: unknown): Settings["projects"] {
     if (/[*?]/.test(directory)) throw new Error(`${name} names a directory, so it cannot hold * or ?`)
     if (directory.includes("${project}")) throw new Error(`${name} cannot use \${project}, which is what picks the project`)
     if (entry.sandbox !== undefined && !isRecord(entry.sandbox)) throw new Error(`${name}.sandbox must be an object with filesystem`)
-    only(entry.sandbox ?? {}, `${name}.sandbox`, ["filesystem"], RENAMED)
-    projects[directory] = filesystem((entry.sandbox as Raw | undefined)?.filesystem, `${name}.sandbox.filesystem`, { project: true })
+    only(entry.sandbox ?? {}, `${name}.sandbox`, ["filesystem", "env"], RENAMED)
+    const sandbox = entry.sandbox as Raw | undefined
+    projects[directory] = { filesystem: filesystem(sandbox?.filesystem, `${name}.sandbox.filesystem`), env: envEntries(sandbox?.env, `${name}.sandbox.env`) }
   }
   return projects
 }
 
-export function parseOptions(raw: Raw): Settings {
+/** `directory` is where a relative `dataDir` is taken from: the project OpenCode was started in. */
+export function parseOptions(raw: Raw, directory = process.cwd()): Settings {
   if (raw.judge !== undefined && !isRecord(raw.judge)) {
     throw new Error(`judge must be an object with provider and model, not ${typeof raw.judge}`)
   }
@@ -122,14 +132,14 @@ export function parseOptions(raw: Raw): Settings {
 
   // TODO: remove auditDir, which dataDir and auditLog.enabled replace.
   const { auditDir } = raw
-  if (auditDir !== undefined && auditDir !== false && (typeof auditDir !== "string" || !auditDir)) {
+  if (auditDir !== undefined && auditDir !== false && (typeof auditDir !== "string" || !auditDir.trim())) {
     throw new Error("auditDir must be a directory path or false")
   }
   const chosen = raw.dataDir ?? (typeof auditDir === "string" ? auditDir : DEFAULT_DATA_DIR)
-  if (typeof chosen !== "string" || !chosen) throw new Error("dataDir must be a directory path")
+  if (typeof chosen !== "string" || !chosen.trim()) throw new Error("dataDir must be a directory path")
   if (chosen.includes("${project}")) throw new Error("dataDir cannot use ${project}, because it does not depend on the project")
   if (chosen.includes("${plugin}")) throw new Error("dataDir cannot use ${plugin}, because it is what names that directory")
-  const dataDir = expandPath(chosen, dirs(process.cwd()))
+  const dataDir = expandPath(chosen, dirs(directory))
 
   return {
     provider,

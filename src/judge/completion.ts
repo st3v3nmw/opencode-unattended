@@ -1,5 +1,5 @@
 import { parseDuration } from "../duration.ts"
-import { API_KEY_ENV, hostOf, post, sleep } from "./http.ts"
+import { apiKeyFrom, hostOf, post, sleep } from "./http.ts"
 import {
   type Judge,
   type JudgeOptions,
@@ -29,6 +29,8 @@ export interface CompletionOptions {
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   now: () => number
   env: Record<string, string | undefined>
+  /** Fails a review at once when there is no key, instead of sending a request that will be refused. */
+  requireKey: boolean
 }
 
 const CONFIG_KEYS = ["model", "baseURL"] as const
@@ -115,6 +117,11 @@ export function judgeConfig(options: JudgeOptions): JudgeConfig {
     if (typeof value !== "string" || !value.trim()) throw new Error(`judge.${key} must be a non-empty string`)
     config[key] = value.trim()
   }
+  try {
+    if (!/^https?:$/.test(new URL(config.baseURL).protocol)) throw new Error()
+  } catch {
+    throw new Error(`judge.baseURL must be an http or https URL such as "http://localhost:11434/v1", not "${config.baseURL}"`)
+  }
   if (options.promptCache !== undefined) config.promptCache = promptCacheConfig(options.promptCache)
   return config
 }
@@ -126,6 +133,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
     maxTokens: DEFAULT_MAX_TOKENS,
     promptCache: { enabled: false, ttl: DEFAULT_CACHE_TTL },
     fetch: globalThis.fetch,
+    requireKey: false,
     sleep,
     now: Date.now,
     ...partial,
@@ -136,7 +144,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
     id: options.model,
     provider: hostOf(options.baseURL),
     async decide(request, context, signal) {
-      const apiKey = options.env[API_KEY_ENV]?.trim()
+      const apiKey = apiKeyFrom(options.env, options.requireKey, options.baseURL)
 
       const { enabled: cached, ttl } = options.promptCache
       const payload = JSON.stringify({
@@ -154,7 +162,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
           { role: "user", content: renderRequest(request, context) },
         ],
       })
-      const response = await post({
+      const body = (await post({
         url: endpoint(options.baseURL),
         headers: { "content-type": "application/json", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
         body: payload,
@@ -164,9 +172,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
         fetch: options.fetch,
         sleep: options.sleep,
         now: options.now,
-      })
-      if (!response.ok) throw new Error(`judge HTTP ${response.status}`)
-      const body = (await response.json()) as {
+      })) as {
         choices?: { finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }[]
         usage?: RawUsage
       }

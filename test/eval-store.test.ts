@@ -20,6 +20,12 @@ describe("eval store", () => {
     expect(caseId({ ...shell("allow", "ls"), context: { messages: ["hi"] } })).not.toBe(caseId(shell("allow", "ls")))
   })
 
+  test("a decision run depends on the question and the threshold, a completion run on the prompt and the schema", () => {
+    expect(promptId("completion")).not.toBe(promptId("decision"))
+    expect(promptId("completion")).toBe(promptId())
+    expect(promptId("decision")).toMatch(/^[0-9a-f]{10}$/)
+  })
+
   test("runs are saved, reloaded, and kept apart by model, prompt and sample", () => {
     const run = emptyRun("host.test", "vendor/model-a", "abc123")
     run.outcomes[caseId(cases[0]!)] = { verdict: "allow", reason: "", ms: 10 }

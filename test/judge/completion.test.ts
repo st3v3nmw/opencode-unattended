@@ -207,6 +207,14 @@ describe("judge options from config", () => {
     expect(() => judgeConfig({ baseURL: "u" })).toThrow("missing required options: judge.model")
   })
 
+  test.each([["localhost:11434/v1"], ["ftp://x.example/v1"], ["not a url"], ["/v1"]])("rejects the baseURL %p, which cannot be fetched", (baseURL) => {
+    expect(() => judgeConfig({ ...FULL, baseURL })).toThrow("judge.baseURL must be an http or https URL")
+  })
+
+  test("accepts an http baseURL for a server on this machine, and ignores the spaces around it", () => {
+    expect(judgeConfig({ ...FULL, baseURL: " http://localhost:11434/v1 " }).baseURL).toBe("http://localhost:11434/v1")
+  })
+
   test.each([[""], [5]])("rejects %p as a value", (value) => {
     expect(() => judgeConfig({ ...FULL, model: value })).toThrow("judge.model must be a non-empty string")
   })
@@ -326,10 +334,9 @@ describe("retries", () => {
   })
 
   test("understands a Retry-After given as a date", async () => {
-    const { sleeps, result } = run([limited(new Date(Date.now() + 45_000).toUTCString()), allow()])
+    const { sleeps, result } = run([limited(new Date(45_000).toUTCString()), allow()])
     await result
-    expect(sleeps[0]).toBeGreaterThan(40_000)
-    expect(sleeps[0]).toBeLessThanOrEqual(45_000)
+    expect(sleeps).toEqual([45_000])
   })
 
   test("without Retry-After the waits double up to five minutes, and the last is cut so the review ends at thirty", async () => {
@@ -363,6 +370,26 @@ describe("retries", () => {
     const { sleeps, result } = run([], { after: () => new Error("ECONNRESET") })
     await expect(result).rejects.toMatchObject({ message: "judge unreachable: ECONNRESET", name: "JudgeUnavailable" })
     expect(total(sleeps)).toBe(29 * MINUTE)
+  })
+
+  test("a connection that drops after the headers is retried like one that never opened", async () => {
+    const cut = () => new Response(new ReadableStream({ pull: (controller) => controller.error(new Error("socket hang up")) }), { status: 200 })
+    const { sleeps, result } = run([cut(), cut(), allow()])
+    expect((await result).verdict).toBe("allow")
+    expect(sleeps).toEqual([15_000, 30_000])
+  })
+
+  test("a body that never ends is reported as the judge being unreachable once the time runs out", async () => {
+    const { result } = run([], { after: () => new Response(new ReadableStream({ pull: (controller) => controller.error(new Error("reset")) })) })
+    await expect(result).rejects.toMatchObject({ message: "judge unreachable: reset", name: "JudgeUnavailable" })
+  })
+
+  test("a reply that is not JSON fails at once, since asking again would not change it", async () => {
+    const { sleeps, result } = run([new Response("<html>bad gateway</html>", { status: 200 })])
+    const error = await result.catch((e: unknown) => e)
+    expect(error).toMatchObject({ message: "judge replied with something that is not JSON" })
+    expect(error).not.toBeInstanceOf(JudgeUnavailable)
+    expect(sleeps).toEqual([])
   })
 
   test.each([401, 404])("a %i is a misconfiguration, so it fails at once and is not an outage", async (status) => {

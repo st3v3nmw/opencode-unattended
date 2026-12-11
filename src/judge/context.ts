@@ -16,6 +16,10 @@ export function lastUserMessages(
     .map((text) => truncate(text, maxChars))
 }
 
+/** How many messages the user has sent, which tells one turn from the next even when the words are the same. */
+export const userTurns = (messages: readonly { type?: unknown; text?: unknown }[]): number =>
+  messages.filter((m) => m.type === "user" && typeof m.text === "string" && m.text.trim()).length
+
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null
 
 const REJECTED = "permission.rejected"

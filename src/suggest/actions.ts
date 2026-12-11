@@ -1,3 +1,4 @@
+import { basename } from "node:path"
 import type { AuditEntry } from "../audit/audit.ts"
 import { isSpecific, lastMatch, matches, rulesFor, type ActionRule, type ShellRule } from "./rules.ts"
 import { MAX_EXAMPLES, MIN_USES, shorten, suggest, type Candidate } from "./suggest.ts"
@@ -28,7 +29,7 @@ interface Stat {
 
 const newStat = (): Stat => ({ allows: 0, blocked: false, sessions: new Set(), examples: new Set() })
 
-/** The rule a URL would be covered by, and whether the URL rules that out: plain http, credentials or a query string could carry data out. Private hosts and non-URLs give no rule. */
+/** The rule a URL would be covered by, and whether the URL rules that out: plain http, credentials or a query string could carry data out. The audit log keeps a bare `?` for a query it removed. Private hosts and non-URLs give no rule. */
 function webfetchRule(raw: string): { rule: string; tainted: boolean } | undefined {
   let url: URL
   try {
@@ -44,7 +45,7 @@ function webfetchRule(raw: string): { rule: string; tainted: boolean } | undefin
   const prefix = segments.slice(0, owner).map((s) => `${s}/`).join("")
   return {
     rule: `https://${url.host}/${prefix}*`,
-    tainted: url.protocol !== "https:" || url.search !== "" || url.username !== "" || url.password !== "",
+    tainted: url.protocol !== "https:" || url.href.split("#")[0]!.includes("?") || url.username !== "" || url.password !== "",
   }
 }
 
@@ -142,8 +143,14 @@ export function suggestAll(
 
 export type Resolver = (name: string) => boolean
 
+const POSIX_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"])
+
+/** The shell to ask. One that is not POSIX, such as fish or nushell, has no `command -v` and no `$1`, and would call every command missing. */
+export const probeShell = (shell: string | undefined): string => (shell && POSIX_SHELLS.has(basename(shell)) ? shell : "sh")
+
 /** Asks the user's shell with `command -v`, the lookup opencode's non-interactive shell makes. A name with a `/` is a path and counts as found. A shell that cannot start falls back to `sh`. */
-export function shellResolver(shell = process.env.SHELL || "sh"): Resolver {
+export function shellResolver(login = process.env.SHELL): Resolver {
+  const shell = probeShell(login)
   const cache = new Map<string, boolean>()
   return (name) => {
     if (name.includes("/")) return true

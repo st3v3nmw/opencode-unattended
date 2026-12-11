@@ -238,6 +238,10 @@ describe("top", () => {
     ])
   })
 
+  test("a deny is the judge's or your config's, so a request the plugin could not review is not in it", () => {
+    expect(top(entries, "deny")).toEqual([{ label: "rm -rf ~", count: 1 }])
+  })
+
   test("groups errors by message and includes unconfigured", () => {
     expect(top(entries, "error")).toEqual([
       { label: "HTTP 429", count: 2 },

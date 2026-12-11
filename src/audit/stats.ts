@@ -92,7 +92,9 @@ export function monthly(entries: readonly AuditEntry[]): MonthStats[] {
   const groups = new Map<string, AuditEntry[]>()
   for (const entry of entries) {
     const month = monthLabel(entry.time)
-    groups.set(month, [...(groups.get(month) ?? []), entry])
+    const group = groups.get(month)
+    if (group) group.push(entry)
+    else groups.set(month, [entry])
   }
   return [...groups.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -136,6 +138,7 @@ export interface Ranked {
   count: number
 }
 
+/** The most frequent asks or denies, or judge errors. A deny the plugin made because it could not review a request is an outage, not a decision, so `error` lists it and `deny` does not. */
 export function top(entries: readonly AuditEntry[], kind: "ask" | "deny" | "error", limit = 10): Ranked[] {
   const counts = new Map<string, number>()
   const add = (label: string) => counts.set(label, (counts.get(label) ?? 0) + 1)
@@ -145,7 +148,7 @@ export function top(entries: readonly AuditEntry[], kind: "ask" | "deny" | "erro
     if (kind === "error") {
       if (entry.reason === "error" || entry.reason === "unavailable") add(entry.error ?? "unknown error")
       else if (entry.reason === "unconfigured") add("judge not configured")
-    } else if (entry.effect === kind) {
+    } else if (entry.effect === kind && !(kind === "deny" && entry.by === "plugin" && entry.reason !== undefined && UNREVIEWED.includes(entry.reason))) {
       add(resource(entry))
     }
   }

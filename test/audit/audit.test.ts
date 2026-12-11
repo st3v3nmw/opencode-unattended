@@ -28,6 +28,10 @@ describe("sanitize", () => {
     expect(result.resources).toEqual(["cat ~/x", "ls ~"])
   })
 
+  test("leaves the home path where it is the end of a longer name", () => {
+    expect(sanitize(entry({ resources: [`/backup${home}/x`, `cat ${home}/x`] })).resources).toEqual([`/backup${home}/x`, "cat ~/x"])
+  })
+
   test("leaves a sibling path that merely starts with the home path", () => {
     expect(sanitize(entry({ resources: [`${home}2/x`] })).resources).toEqual([`${home}2/x`])
   })
@@ -43,12 +47,21 @@ describe("sanitize", () => {
   })
 
   test("drops the query string and fragment from webfetch URLs only", () => {
-    expect(sanitize(entry({ action: "webfetch", resources: ["https://a.example/p?token=1#frag"] })).resources).toEqual([
-      "https://a.example/p",
+    expect(sanitize(entry({ action: "webfetch", resources: ["https://a.example/p?token=1#frag", "https://a.example/q#frag"] })).resources).toEqual([
+      "https://a.example/p?",
+      "https://a.example/q",
     ])
     expect(sanitize(entry({ action: "shell", resources: ["curl https://a.example/p?x=1"] })).resources).toEqual([
       "curl https://a.example/p?x=1",
     ])
+  })
+
+  test("keeps a bare ? where a query was and no password, so the log never holds a secret from a URL and still shows it was there", () => {
+    const [kept] = sanitize(entry({ action: "webfetch", resources: ["https://user:hunter2@a.example/p?token=1"] })).resources
+    expect(kept).toBe("https://redacted@a.example/p?")
+    expect(kept).not.toContain("hunter2")
+    expect(kept).not.toContain("token")
+    expect(sanitize(entry({ action: "webfetch", resources: ["not a url?secret=1#x"] })).resources).toEqual(["not a url?"])
   })
 
   test("entries your config allowed keep no resources", () => {

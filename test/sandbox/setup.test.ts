@@ -7,7 +7,7 @@ import { createSandbox } from "../../src/sandbox/wrapper.ts"
 import { GUARDED } from "../../src/sandbox/guard.ts"
 import { readSnapshots } from "../../src/sandbox/snapshot.ts"
 
-const SANDBOX = { enabled: true, filesystem: {}, env: [] }
+const SANDBOX = { enabled: true, filesystem: {}, env: [], network: "allow" as const }
 const settings = (extra: Partial<Parameters<typeof startSandbox>[1]> = {}, dir = dataDir()) => ({ sandbox: SANDBOX, projects: {}, dataDir: dir, ...extra })
 
 function host(tools: string[] = GUARDED) {
@@ -132,6 +132,24 @@ describe("the environment commands get", () => {
     expect(event.env).toEqual({ KEEP: "1" })
     expect(readFileSync(event.shell, "utf8")).toContain("-u 'MY_TOKEN'")
   })
+
+  test.skipIf(!works)("a credential that appears after the sandbox started is unset by the wrapper too", async () => {
+    const dir = dataDir()
+    const { ctx, hooks } = host()
+    await startSandbox(ctx, settings({}, dir), { warn: () => {}, env: { PATH: process.env.PATH } })
+    const event = { shell: "/bin/sh", env: { LATE_TOKEN: "x" } as Record<string, string | undefined> }
+    hooks[0]!(event)
+    expect(readFileSync(event.shell, "utf8")).toContain("-u 'LATE_TOKEN'")
+  })
+
+  test("the project's own entries keep or drop variables on top of the sandbox's", async () => {
+    const dir = dataDir()
+    const { ctx } = host()
+    const env = { PATH: "/usr/bin", PROJECT_TOKEN: "a", OTHER_TOKEN: "b", CUSTOM_ID: "c" }
+    const projects = { "/work": { filesystem: {}, env: ["!PROJECT_TOKEN", "CUSTOM_*"] }, "/elsewhere": { filesystem: {}, env: ["!OTHER_TOKEN"] } }
+    await startSandbox(ctx, settings({ projects }, dir), { warn: () => {}, platform: "win32", env })
+    expect(readSnapshots(dir)[0]!.env).toEqual([{ name: "CUSTOM_ID", why: "config" }, { name: "OTHER_TOKEN", why: "name" }])
+  })
 })
 
 describe("the policy it starts with", () => {
@@ -153,7 +171,7 @@ describe("the policy it starts with", () => {
 
   test("takes the entry of the project it is in, and no other", async () => {
     const [snapshot] = await started({
-      projects: { "/work": { "${project}/.env": "deny" }, "/elsewhere": { "~/x": "deny" } },
+      projects: { "/work": { filesystem: { "${project}/.env": "deny" }, env: [] }, "/elsewhere": { filesystem: { "~/x": "deny" }, env: [] } },
     })
     expect(snapshot!.entries).toContainEqual({ path: "/work/app/.env", level: "deny", from: "project" })
     expect(snapshot!.entries.some((e) => e.path === join(home, "x"))).toBe(false)

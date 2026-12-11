@@ -190,7 +190,7 @@ describe("non-shell requests", () => {
 })
 
 describe("plugin setup", () => {
-  const setup = (options: Record<string, unknown>) => plugin.setup({ options } as never)
+  const setup = (options: Record<string, unknown>) => plugin.setup({ options, location: { directory: "/work/app" } } as never)
 
   test("refuses to load without a provider, or without the options the provider needs, naming them", async () => {
     await expect(setup({})).rejects.toThrow("opencode-unattended: judge.provider is required")
@@ -261,6 +261,16 @@ describe("plugin telemetry", () => {
         ["judge", "shell", "deny"],
         ["config", "external_directory", "deny"],
       ])
+    })
+
+    test("is counted when it is another request of the same action as one the plugin saw, such as a second directory", async () => {
+      const dir = logDir()
+      const { run, toolHooks } = await load({ x: "allow" }, { options: { auditLog: { enabled: true }, dataDir: dir } })
+      await run({ action: "external_directory", resources: ["/srv/*"], effect: "ask", source: { type: "tool", messageID: "m", id: "c6" } })
+      toolHooks["execute.after"]!(blocked("c6", "external_directory", ["/srv/*"]))
+      toolHooks["execute.after"]!(blocked("c6", "external_directory", ["/etc/*"]))
+      expect(readEntries(dir).map((e) => [e.by, e.resources])).toContainEqual(["config", ["/etc/*"]])
+      expect(readEntries(dir).filter((e) => e.by === "config")).toHaveLength(1)
     })
 
     test("is told apart from any other failure of a call", async () => {

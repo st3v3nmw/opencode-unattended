@@ -78,6 +78,24 @@ describe("within", () => {
   })
 })
 
+describe("within, on macOS", () => {
+  test("ignores case when told to, and still stops at a name that only starts the same", () => {
+    expect(within("/Users/Dev/.AWS/config", "/users/dev/.aws", true)).toBe(true)
+    expect(within("/USERS/DEV/.AWS", "/users/dev/.aws", true)).toBe(true)
+    expect(within("/Users/Dev/.AWSX", "/users/dev/.aws", true)).toBe(false)
+    expect(within("/Users/Dev/.AWS/config", "/users/dev/.aws")).toBe(false)
+  })
+
+  test("entries made for macOS apply whatever the case of the path asked about, and others do not", () => {
+    const layers = { defaults: { "${project}/opencode.json": "read-only", "${home}/.aws": "deny" } as const }
+    const mac = resolve(layers, where, { platform: "darwin" })
+    expect(levelOf(join(project, "OPENCODE.JSON"), mac)).toBe("read-only")
+    expect(levelOf(join(home, ".AWS", "config"), mac)).toBe("deny")
+    const linux = resolve(layers, where, { platform: "linux" })
+    expect(levelOf(join(project, "OPENCODE.JSON"), linux)).toBe("read-write")
+  })
+})
+
 describe("canonical", () => {
   test("follows symbolic links, including through a path that does not exist yet", () => {
     mkdirSync(join(root, "keys"), { recursive: true })
@@ -93,14 +111,14 @@ describe("resolve", () => {
   const base = { defaults: { "${data}/opencode/auth.json": "deny", "~/.aws": "deny" } as const }
 
   test("starts from the defaults, with each key as a path", () => {
-    expect(resolve(base, where)).toEqual([
+    expect(resolve(base, where, { platform: "linux" })).toEqual([
       entry(join(home, ".local/share/opencode/auth.json"), "deny", "default"),
       entry(join(home, ".aws"), "deny", "default"),
     ])
   })
 
   test("your config adds to them, and a path named again takes the later level and says where it came from", () => {
-    const entries = resolve({ ...base, config: { "~/.aws": "read-only", "~/.ssh": "deny" } }, where)
+    const entries = resolve({ ...base, config: { "~/.aws": "read-only", "~/.ssh": "deny" } }, where, { platform: "linux" })
     expect(entries).toContainEqual(entry(join(home, ".aws"), "read-only", "config"))
     expect(entries).toContainEqual(entry(join(home, ".ssh"), "deny", "config"))
     expect(entries).toContainEqual(entry(join(home, ".local/share/opencode/auth.json"), "deny", "default"))
@@ -121,7 +139,7 @@ describe("resolve", () => {
         [join(root, "elsewhere")]: { "${project}/z": "deny" },
       },
     }
-    const entries = resolve(layers, where)
+    const entries = resolve(layers, where, { platform: "linux" })
     expect(entries).toEqual([entry(join(project, ".env"), "read-write", "project")])
   })
 
@@ -220,6 +238,14 @@ describe("patterns", () => {
     expect(levelOf(join(project, "a/k.pem"), entries)).toBe("read-only")
     expect(levelOf(join(project, "a/.envx"), entries)).toBe("read-write")
     expect(covers(entries[1]!, join(project, "x/.env"))).toBe(true)
+  })
+
+  test("a path written at the root of the project beats a ** pattern for the same name, from a later layer or the same one", () => {
+    const entries = [pattern(`${project}/**/.env`, "deny", "default"), entry(join(project, ".env"), "read-write")]
+    expect(levelOf(join(project, ".env"), entries)).toBe("read-write")
+    expect(levelOf(join(project, "sub/.env"), entries)).toBe("deny")
+    const resolved = resolve({ defaults: { "${project}/**/.env": "deny" }, config: { "${project}/.env": "read-write" } }, where)
+    expect(levelOf(join(project, ".env"), resolved)).toBe("read-write")
   })
 
   test("effective keeps every pattern and orders the entries least specific first", () => {

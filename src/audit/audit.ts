@@ -55,21 +55,27 @@ function tildify(text: string): string {
   let from = 0
   for (let at = text.indexOf(home); at !== -1; at = text.indexOf(home, from)) {
     const next = text[at + home.length]
+    const before = text[at - 1]
     out += text.slice(from, at)
-    out += next === undefined || next === "/" ? "~" : home
+    out += (next === undefined || next === "/") && (before === undefined || !/[\w.~-]/.test(before)) ? "~" : home
     from = at + home.length
   }
   return out + text.slice(from)
 }
 
+/** Drops the query string, fragment and password. A bare `?` stays where a query was and a placeholder user where credentials were, so a reader of the log can tell a request carried them. */
 function stripUrlDetail(text: string): string {
   try {
     const url = new URL(text)
-    url.search = ""
+    if (url.search !== "") url.search = "?"
     url.hash = ""
+    if (url.username !== "" || url.password !== "") {
+      url.username = "redacted"
+      url.password = ""
+    }
     return url.toString()
   } catch {
-    return text.replace(/[?#].*$/, "")
+    return text.replace(/#.*$/s, "").replace(/\?.*$/s, "?")
   }
 }
 

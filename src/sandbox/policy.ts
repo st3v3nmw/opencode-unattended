@@ -16,6 +16,8 @@ export interface Entry {
   level: Level
   from: Layer
   glob?: Glob
+  /** Set on macOS, where `/Work/App` and `/work/app` are one directory. */
+  insensitive?: boolean
 }
 
 /** Devices commands use routinely. Every other device stays closed. On Linux the standard streams are links into /proc, made by the wrapper, which gives commands a /proc of their own. */
@@ -79,7 +81,7 @@ export const defaults = ({ git = [], platform = process.platform, bin = [], gitF
   "${cache}": "read-write",
   ...(platform === "darwin" ? { "${home}/Library/Caches": "read-write" } : {}),
   ...(platform === "darwin" ? DEVICES.darwin : DEVICES.other),
-  // Real credentials. A plain path loses to these patterns, so each opening is written with `**` too.
+  // Real credentials. The openings are patterns too, so they reach the same depths.
   "${project}/**/.env": "deny",
   "${project}/**/.env.*": "deny",
   ...Object.fromEntries(ENV_TEMPLATES.map((name): [string, Level] => [`\${project}/**/.env.${name}`, "read-write"])),
@@ -124,7 +126,13 @@ export function canonical(path: string): string {
   }
 }
 
-export const within = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep)
+export function within(path: string, root: string, insensitive = false): boolean {
+  const base = root.endsWith(sep) ? root : root + sep
+  if (path === root || path.startsWith(base)) return true
+  if (!insensitive) return false
+  const lower = path.toLowerCase()
+  return lower === root.toLowerCase() || lower.startsWith(base.toLowerCase())
+}
 
 const depth = (path: string) => path.split(sep).filter(Boolean).length
 
@@ -138,12 +146,21 @@ export interface Layers {
 function entriesFor(key: string, level: Level, from: Layer, where: Dirs, insensitive: boolean): Entry[] {
   const { prefix, rest } = split(expandKey(key, where))
   const make = (fixed: string): Entry => {
-    if (!rest.length) return { path: fixed, level, from }
+    if (!rest.length) return { path: fixed, level, from, ...(insensitive ? { insensitive } : {}) }
     const glob: Glob = { prefix: fixed, rest, insensitive }
     return { path: show(glob), level, from, glob }
   }
   const real = make(canonical(prefix))
   return prefix === canonical(prefix) ? [real] : [real, make(prefix)]
+}
+
+/** The key naming the deepest directory that holds the project, if any does. */
+export function projectKey(keys: readonly string[], where: Dirs): string | undefined {
+  const project = canonical(where.project)
+  return keys
+    .map((key) => ({ key, path: entriesFor(key, "deny", "project", where, false)[0]!.path }))
+    .filter(({ path }) => within(project, path))
+    .sort((a, b) => depth(b.path) - depth(a.path))[0]?.key
 }
 
 /** Layers add up. The project entry naming the deepest enclosing directory comes last. */
@@ -158,12 +175,8 @@ export function resolve(layers: Layers, where: Dirs, { platform = process.platfo
   add(layers.defaults, "default")
   add(layers.config, "config")
 
-  const project = canonical(where.project)
-  const named = Object.keys(layers.projects ?? {})
-    .map((key) => ({ key, path: entriesFor(key, "deny", "project", where, insensitive)[0]!.path }))
-    .filter(({ path }) => within(project, path))
-    .sort((a, b) => depth(b.path) - depth(a.path))[0]
-  if (named) add(layers.projects![named.key], "project")
+  const named = projectKey(Object.keys(layers.projects ?? {}), where)
+  if (named !== undefined) add(layers.projects![named], "project")
 
   return [...merged.values()]
 }
@@ -178,7 +191,7 @@ export function compare(a: Entry, b: Entry): number {
   return x.segments - y.segments || x.plain - y.plain || LAYERS[a.from] - LAYERS[b.from] || STRICTNESS[a.level] - STRICTNESS[b.level]
 }
 
-export const covers = (entry: Entry, path: string) => (entry.glob ? matches(entry.glob, path) : within(path, entry.path))
+export const covers = (entry: Entry, path: string) => (entry.glob ? matches(entry.glob, path) : within(path, entry.path, entry.insensitive))
 
 /** Least specific first, so later rules override earlier ones. Open paths with nothing restricted around them are dropped. */
 export function effective(entries: readonly Entry[]): Entry[] {
@@ -198,7 +211,7 @@ export function levelOf(path: string, entries: readonly Entry[]): Level {
 export function holdsDenied(directory: string, entries: readonly Entry[], matched: (glob: Glob) => readonly string[] | undefined = () => []): boolean {
   return entries.some((entry) => {
     if (entry.level !== "deny") return false
-    if (!entry.glob) return entry.path !== directory && within(entry.path, directory) && levelOf(entry.path, entries) === "deny"
+    if (!entry.glob) return entry.path !== directory && within(entry.path, directory, entry.insensitive) && levelOf(entry.path, entries) === "deny"
     const paths = matched(entry.glob)
     return paths === undefined || paths.some((path) => within(path, directory) && levelOf(path, entries) === "deny")
   })

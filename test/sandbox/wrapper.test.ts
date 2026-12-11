@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { split } from "../../src/sandbox/paths.ts"
@@ -9,6 +9,18 @@ import { bwrapScript, createSandbox, heldDirs, seatbeltProfile, withHolders } fr
 
 const scratch = () => realpathSync(mkdtempSync(join(tmpdir(), "unattended-wrapper-")))
 const entry = (path: string, level: Entry["level"]): Entry => ({ path, level, from: "config" })
+
+describe("seatbeltProfile, for the network", () => {
+  test("allow adds nothing, deny closes it, and loopback leaves this machine's own addresses", () => {
+    const base = seatbeltProfile([entry("/a", "deny")])
+    expect(base).not.toContain("network")
+    expect(seatbeltProfile([entry("/a", "deny")], [], "allow")).toBe(base)
+    const deny = seatbeltProfile([entry("/a", "deny")], [], "deny")
+    expect(deny.trimEnd().split("\n").at(-1)).toBe("(deny network*)")
+    const loopback = seatbeltProfile([entry("/a", "deny")], [], "loopback").trimEnd().split("\n")
+    expect(loopback.slice(-4)).toEqual(["(deny network*)", `(allow network-outbound (remote ip "localhost:*"))`, `(allow network-bind (local ip "localhost:*"))`, `(allow network-inbound (local ip "localhost:*"))`])
+  })
+})
 
 describe("seatbeltProfile", () => {
   test("allows everything, then sets what each entry permits, in the order given", () => {
@@ -71,6 +83,13 @@ describe("heldDirs", () => {
     const env = pattern("/p/**/.env", "deny")
     expect(heldDirs([env], () => [])).toEqual(["/p"])
     expect(heldDirs([env], () => ["/p/apps/api/.env", "/p/.env"])).toEqual(["/p", "/p/apps", "/p/apps/api"])
+  })
+
+  test("a match that a more specific entry opens does not hold its directory", () => {
+    const deny = pattern("/p/**/.env.*", "deny")
+    const open = pattern("/p/**/.env.example", "read-write")
+    const matched = (found: Entry) => (found === deny ? ["/p/a/.env.local", "/p/b/c/.env.example"] : [])
+    expect(heldDirs([deny, open], matched)).toEqual(["/p", "/p/a"])
   })
 })
 
@@ -158,6 +177,12 @@ describe("bwrapScript", () => {
     for (const root of ["deny", "read-only"] as const) expect(bwrapScript("/bin/sh", [entry("/", root)])).toContain("--unshare-pid --proc /proc")
   })
 
+  test("deny cuts off the network with --unshare-net, and allow leaves it alone", () => {
+    const root = [entry("/", "read-only")]
+    expect(bwrapScript("/bin/sh", root, [], "deny")).toContain("--die-with-parent --unshare-net --unshare-pid")
+    expect(bwrapScript("/bin/sh", root, [], "allow")).not.toContain("--unshare-net")
+  })
+
   test("in an empty root the standard streams are links into /proc, since bwrap cannot bind a path that resolves to a pipe", () => {
     const empty = bwrapScript("/bin/sh", [entry("/", "deny")])
     for (const [fd, name] of [["0", "stdin"], ["1", "stdout"], ["2", "stderr"]]) expect(empty).toContain(`--symlink /proc/self/fd/${fd} /dev/${name}`)
@@ -194,6 +219,25 @@ describe("createSandbox on Linux, where a pattern is listed for each command", (
     expect(readFileSync(box.wrapper("/bin/sh"), "utf8")).toBe(before)
     now = 16_000
     expect(readFileSync(box.wrapper("/bin/sh"), "utf8")).toContain(join(project, "later", ".env"))
+  })
+
+  test("a match that a more specific entry opens is not masked, nor bound onto itself, so it and its directory can be renamed", () => {
+    mkdirSync(join(project, "open"), { recursive: true })
+    writeFileSync(join(project, "open", ".env.example"), "x")
+    writeFileSync(join(project, "open", ".env.local"), "y")
+    const entries = [entry(dir, "read-write"), pattern(`${project}/**/.env.*`, "deny"), pattern(`${project}/**/.env.example`, "read-write")]
+    const box = createSandbox({ entries, dir: join(dir, "sandbox"), platform: "linux" })
+    const text = readFileSync(box.wrapper("/bin/sh"), "utf8")
+    expect(text).toContain(join(project, "open", ".env.local"))
+    expect(text).not.toContain(join(project, "open", ".env.example"))
+    expect(text).toContain(`--bind '${join(project, "open")}' '${join(project, "open")}'`)
+  })
+
+  test('network "loopback" stops it from starting, since bubblewrap shares the network whole or not at all, and says what to set instead', () => {
+    const box = createSandbox({ entries: [], dir: join(dir, "sandbox"), platform: "linux", network: "loopback" })
+    const problem = box.probe()
+    expect(problem?.reason).toContain("not available on Linux")
+    expect(problem?.remedy).toContain('"deny"')
   })
 
   test("a pattern too big to list stops the sandbox from starting, with what to do about it", () => {
@@ -246,6 +290,40 @@ describe("createSandbox on macOS, where a pattern is listed to keep the director
     box.wrapper("/bin/sh")
     expect(profiles(dir)).toHaveLength(2)
     expect(profiles(dir).some((profile) => profile.includes(join(project, "later")))).toBe(true)
+  })
+})
+
+describe("createSandbox, for the scripts it writes", () => {
+  test("a script is written whole, leaving nothing else in the directory", () => {
+    const dir = join(scratch(), "sandbox")
+    const box = createSandbox({ entries: [], dir, platform: "linux" })
+    const path = box.wrapper("/bin/sh")
+    expect(readdirSync(dir)).toEqual([path.slice(dir.length + 1)])
+    expect(statSync(path).mode & 0o777).toBe(0o700)
+  })
+
+  test("a script no session has used for a month is removed, and one in use or another file is not", () => {
+    const dir = join(scratch(), "sandbox")
+    mkdirSync(dir, { recursive: true })
+    const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000)
+    for (const name of ["shell-old.sh", "profile-old.sb", "notes.txt"]) {
+      writeFileSync(join(dir, name), "x")
+      utimesSync(join(dir, name), old, old)
+    }
+    writeFileSync(join(dir, "shell-recent.sh"), "x")
+    const box = createSandbox({ entries: [], dir, platform: "linux" })
+    const path = box.wrapper("/bin/sh")
+    expect(readdirSync(dir).sort()).toEqual(["notes.txt", "shell-recent.sh", path.slice(dir.length + 1)].sort())
+  })
+
+  test("using a script again keeps it from going stale", () => {
+    const dir = join(scratch(), "sandbox")
+    const box = createSandbox({ entries: [], dir, platform: "linux" })
+    const path = box.wrapper("/bin/sh")
+    const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000)
+    utimesSync(path, old, old)
+    box.wrapper("/bin/sh")
+    expect(Date.now() - statSync(path).mtimeMs).toBeLessThan(60_000)
   })
 })
 

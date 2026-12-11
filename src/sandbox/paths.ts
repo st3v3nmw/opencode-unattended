@@ -58,13 +58,15 @@ function regex(glob: Glob): RegExp {
 
 export function matches(glob: Glob, path: string): boolean {
   const root = glob.prefix === "/" ? "/" : glob.prefix + "/"
-  if (!path.startsWith(root)) return false
+  if (glob.insensitive ? path.slice(0, root.length).toLowerCase() !== root.toLowerCase() : !path.startsWith(root)) return false
   return regex(glob).test(path.slice(root.length))
 }
 
+// A globstar names no segment, since it can match none, so a root-level path is as specific as the same name under a globstar.
 export function size(glob: Glob): { segments: number; plain: number } {
   const depth = glob.prefix.split("/").filter(Boolean).length
-  return { segments: depth + glob.rest.length, plain: depth + glob.rest.filter((segment) => segment !== GLOBSTAR && !wild(segment)).length }
+  const named = glob.rest.filter((segment) => segment !== GLOBSTAR)
+  return { segments: depth + named.length, plain: depth + named.filter((segment) => !wild(segment)).length }
 }
 
 export const show = (glob: Glob) => join(glob.prefix, ...glob.rest)
@@ -117,7 +119,7 @@ export interface Walk {
 /** How many directories down a `**` goes. Deeper matches aren't listed. */
 export const DEPTH = 8
 
-/** What exists now and matches. Symbolic links aren't followed, since the kernel judges their targets. Throws `PatternError` when the walk is too big. */
+/** What exists now and matches. A symbolic link can be a match, so a command cannot read through a link named like a secret, and is never entered. Throws `PatternError` when the walk is too big. */
 export function expand(glob: Glob, { limit = 200_000, now = Date.now, budget = 3_000, depth: deepest = DEPTH }: Walk = {}): string[] {
   const found: string[] = []
   const started = now()
@@ -132,9 +134,7 @@ export function expand(glob: Glob, { limit = 200_000, now = Date.now, budget = 3
       )
     }
     try {
-      return readdirSync(dir, { withFileTypes: true })
-        .filter((entry) => !entry.isSymbolicLink())
-        .map((entry) => ({ name: entry.name, directory: entry.isDirectory() }))
+      return readdirSync(dir, { withFileTypes: true }).map((entry) => ({ name: entry.name, directory: entry.isDirectory() }))
     } catch {
       return []
     }
@@ -154,7 +154,8 @@ export function expand(glob: Glob, { limit = 200_000, now = Date.now, budget = 3
     if (!wild(segment)) {
       const next = join(dir, unescape(segment))
       try {
-        if (!lstatSync(next).isSymbolicLink()) visit(next, at + 1, down)
+        const link = lstatSync(next).isSymbolicLink()
+        if (!link || at === glob.rest.length - 1) visit(next, at + 1, down)
       } catch {}
       return
     }

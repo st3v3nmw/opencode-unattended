@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { GUARDED, READS, WRITES, find, guard } from "../../src/sandbox/guard.ts"
-import type { Entry } from "../../src/sandbox/policy.ts"
+import { defaults, effective, resolve, type Entry } from "../../src/sandbox/policy.ts"
 import { dirs } from "../../src/sandbox/paths.ts"
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "unattended-guard-")))
@@ -16,6 +16,7 @@ writeFileSync(secret, "secret")
 symlinkSync(secret, join(root, "project", "link"))
 symlinkSync(docs, join(root, "project", "docs-link"))
 const where = dirs(join(root, "project"), { env: {}, home: join(root, "home"), temp: root })
+const real = dirs(join(root, "project"), { env: {}, home: join(root, "home"), temp: join(root, "temp"), plugin: join(root, "plugin") })
 const entries: Entry[] = [
   { path: secret, level: "deny", from: "config" },
   { path: docs, level: "read-only", from: "config" },
@@ -93,6 +94,39 @@ describe("find", () => {
     expect(find("patch", { patch: "--- ../docs/a.md\n+++ ../docs/a.md\n@@ -1 +1 @@\n-a\n+b\n" }, entries, where)).toBeString()
     expect(find("patch", { patch: diff("src/a.ts", "src/a.ts") }, entries, where)).toBeUndefined()
     expect(find("patch", { patch: "--- /dev/null\n+++ b/src/new.ts\n@@ -0,0 +1 @@\n+x\n" }, entries, where)).toBeUndefined()
+  })
+
+  test("a patch of an ordinary file passes under the default policy, where / is denied and a slash is in every diff header", () => {
+    const base = effective(resolve({ defaults: defaults({ platform: "linux" }) }, real))
+    const diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-x / y\n+x / z\n"
+    expect(find("patch", { patch: diff }, base, real)).toBeUndefined()
+    expect(find("patch", { patch: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** End Patch" }, base, real)).toBeUndefined()
+    expect(find("patch", { patch: "--- a/opencode.json\n+++ b/opencode.json\n@@ -1 +1 @@\n-a\n+b\n" }, base, real)).toBeString()
+  })
+
+  test("what a tool is given to match or write is not taken for a path", () => {
+    const base = effective(resolve({ defaults: defaults({ platform: "linux" }) }, real))
+    expect(find("grep", { pattern: ".env", path: "src" }, base, real)).toBeUndefined()
+    expect(find("grep", { pattern: "/", path: "src", include: "opencode.json" }, base, real)).toBeUndefined()
+    expect(find("grep", { pattern: "~", path: "src" }, base, real)).toBeUndefined()
+    expect(find("edit", { filePath: "README.md", oldString: "opencode.json", newString: "opencode.jsonc" }, base, real)).toBeUndefined()
+    expect(find("edit", { filePath: "a.ts", oldString: "/", newString: "-" }, base, real)).toBeUndefined()
+    expect(find("write", { filePath: "notes.txt", content: ".env" }, base, real)).toBeUndefined()
+    expect(find("edit", { filePath: "opencode.json", oldString: "a", newString: "b" }, base, real)).toBe("opencode.json")
+    expect(find("write", { filePath: ".env", content: "a" }, base, real)).toBe(".env")
+  })
+
+  test("a diff is read when its paths are quoted, renamed or copied, or followed by a timestamp", () => {
+    const base = effective(resolve({ defaults: defaults({ platform: "linux" }) }, real))
+    const hit = (patch: string) => find("patch", { patch }, base, real)
+    expect(hit('--- "a/opencode.json"\n+++ "b/opencode.json"\n@@ -1 +1 @@\n-a\n+b\n')).toBeString()
+    expect(hit('--- a/x\n+++ "b/.env"\n@@ -1 +1 @@\n-a\n+b\n')).toBeString()
+    expect(hit('--- "a/caf\\303\\251/.env"\n+++ "b/caf\\303\\251/.env"\n@@ -1 +1 @@\n-a\n+b\n')).toBeString()
+    expect(hit("diff --git a/x.ts b/opencode.json\nsimilarity index 100%\nrename from x.ts\nrename to opencode.json\n")).toBeString()
+    expect(hit("diff --git a/opencode.json b/y.json\nsimilarity index 100%\ncopy from opencode.json\ncopy to y.json\n")).toBeString()
+    expect(hit("diff --git a/y.json b/opencode.json\nsimilarity index 100%\ncopy from y.json\ncopy to opencode.json\n")).toBeString()
+    expect(hit("--- a/opencode.json 2026-01-01 00:00:00.000000000 +0000\n+++ b/opencode.json 2026-01-02 00:00:00 +0000\n@@ -1 +1 @@\n-a\n+b\n")).toBeString()
+    expect(hit("--- a/src/ok.ts 2026-01-01 00:00:00\n+++ b/src/ok.ts 2026-01-02 00:00:00\n@@ -1 +1 @@\n-a\n+b\n")).toBeUndefined()
   })
 
   test("a grep over a directory that holds a denied file is blocked, and a read or write of that directory is not", () => {

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { parseJsonc, permissionRules, readRules, readShellRules, shellRules } from "../../src/suggest/config.ts"
+import { defaultConfigPaths, parseJsonc, permissionRules, readRules, readShellRules, shellRules } from "../../src/suggest/config.ts"
 
 describe("parseJsonc", () => {
   test("reads comments and trailing commas", () => {
@@ -20,6 +20,11 @@ describe("parseJsonc", () => {
       s: "a, ]",
       q: 'say "//"',
     })
+  })
+
+  test("a comment between a trailing comma and its bracket does not keep the comma", () => {
+    expect(parseJsonc(`{ "a": [1, // one\n 2, // two\n ], "b": { "c": 1, /* end */ } }`)).toEqual({ a: [1, 2], b: { c: 1 } })
+    expect(parseJsonc(`[ "x", /* a */ /* b */ ]`)).toEqual(["x"])
   })
 
   test("rejects text that is not JSON", () => {
@@ -97,5 +102,27 @@ describe("readShellRules", () => {
   test("names the file that cannot be read", () => {
     expect(() => readShellRules([join(tmpdir(), "unattended-missing.jsonc")])).toThrow("unattended-missing.jsonc")
     expect(() => readShellRules([write("bad.jsonc", "{ nope")])).toThrow("bad.jsonc")
+  })
+})
+
+describe("defaultConfigPaths", () => {
+  const have = (...paths: string[]) => (path: string) => paths.includes(path)
+
+  test("are the global config and the project's, in that order, and only the ones there are", () => {
+    const exists = have("/home/me/.config/opencode/opencode.json", "/work/opencode.jsonc", "/work/opencode.json")
+    expect(defaultConfigPaths({ env: {}, home: "/home/me", cwd: "/work", exists })).toEqual([
+      "/home/me/.config/opencode/opencode.json",
+      "/work/opencode.jsonc",
+      "/work/opencode.json",
+    ])
+  })
+
+  test("the global config is looked for under XDG_CONFIG_HOME when that is set", () => {
+    const exists = have("/xdg/opencode/opencode.jsonc", "/home/me/.config/opencode/opencode.jsonc")
+    expect(defaultConfigPaths({ env: { XDG_CONFIG_HOME: "/xdg" }, home: "/home/me", cwd: "/work", exists })).toEqual(["/xdg/opencode/opencode.jsonc"])
+  })
+
+  test("none at all is an empty list, not an error", () => {
+    expect(defaultConfigPaths({ env: {}, home: "/h", cwd: "/w", exists: () => false })).toEqual([])
   })
 })

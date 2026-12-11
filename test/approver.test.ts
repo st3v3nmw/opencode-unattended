@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { createApprover, TOO_LONG, type ApproverOptions } from "../src/approver.ts"
+import { createApprover, TOO_LONG, type ApproverOptions, type ReviewContext } from "../src/approver.ts"
 import type { ApproverEntry } from "../src/audit/audit.ts"
 import { JudgeNotConfigured, JudgeUnavailable, type Judge, type JudgeContext, type Judgement, type Request, type Verdict } from "../src/judge/judge.ts"
-import { MAX_TOOL_CALL_CHARS } from "../src/judge/limits.ts"
+import { MAX_TOOL_CALL_CHARS, MAX_TRACKED } from "../src/judge/limits.ts"
 
 type Answer = Verdict | Judgement | Error
 
@@ -11,17 +11,19 @@ const judgement = (answer: Verdict | Judgement): Judgement => (typeof answer ===
 const setup = (answers: Answer[] | Answer, options: Partial<ApproverOptions> = {}) => {
   const queue = Array.isArray(answers) ? [...answers] : undefined
   const calls: { request: Request; context: JudgeContext }[] = []
+  const signals: (AbortSignal | undefined)[] = []
   const judge: Judge = {
     id: "fake",
     provider: "fake.example",
-    async decide(request, context) {
+    async decide(request, context, signal) {
       calls.push({ request, context })
+      signals.push(signal)
       const answer = queue ? (queue.length > 1 ? queue.shift()! : queue[0]!) : (answers as Answer)
       if (answer instanceof Error) throw answer
       return judgement(answer)
     },
   }
-  return { approver: createApprover({ judge, ...options }), calls }
+  return { approver: createApprover({ judge, ...options }), calls, signals }
 }
 
 const SUFFIX = "Do not reach the same effect another way. If it is essential, stop and tell the user what you need and why."
@@ -105,8 +107,17 @@ describe("size cap", () => {
 
 })
 
+describe("the signal", () => {
+  test("is given to the judge, so a review can be cut short", async () => {
+    const { approver, signals } = setup("allow")
+    const controller = new AbortController()
+    await approver.review("s", shell("ls"), {}, controller.signal)
+    expect(signals).toEqual([controller.signal])
+  })
+})
+
 describe("when the agent keeps being turned back", () => {
-  const told = async (approver: ReturnType<typeof setup>["approver"], count: number, session = "s", context: Partial<JudgeContext> = {}) => {
+  const told = async (approver: ReturnType<typeof setup>["approver"], count: number, session = "s", context: ReviewContext = {}) => {
     const reviews = []
     for (let i = 0; i < count; i++) reviews.push(await approver.review(session, shell(`cmd ${i}`), context))
     return reviews.map((r) => (r.decision === "deny" ? (r.message!.includes("Stop now") ? "stop" : "deny") : r.decision))
@@ -131,6 +142,30 @@ describe("when the agent keeps being turned back", () => {
     const { approver } = setup("deny", { stopAfter: 2 })
     expect(await told(approver, 3, "s", { messages: ["fix it"] })).toEqual(["deny", "stop", "stop"])
     expect(await told(approver, 2, "s", { messages: ["fix it", "go ahead"] })).toEqual(["deny", "stop"])
+  })
+
+  test("the same words sent twice are two turns, so the second starts the run again", async () => {
+    const { approver } = setup("deny", { stopAfter: 2 })
+    expect(await told(approver, 3, "s", { messages: ["continue"], turn: 1 })).toEqual(["deny", "stop", "stop"])
+    expect(await told(approver, 2, "s", { messages: ["continue"], turn: 2 })).toEqual(["deny", "stop"])
+  })
+
+  test("a session that could not be read does not start the run again, or end the one before it", async () => {
+    const { approver } = setup("deny", { stopAfter: 3 })
+    expect(await told(approver, 2, "s", { messages: ["fix it"], turn: 1 })).toEqual(["deny", "deny"])
+    expect(await told(approver, 1, "s", { unread: true })).toEqual(["stop"])
+    expect(await told(approver, 1, "s", { messages: ["fix it"], turn: 1 })).toEqual(["stop"])
+  })
+
+  test("sessions are forgotten oldest first, so one that is in use is kept", async () => {
+    const { approver } = setup("deny", { stopAfter: 2 })
+    await told(approver, 1, "busy")
+    for (let i = 0; i < MAX_TRACKED; i++) {
+      await told(approver, 1, `other${i}`)
+      if (i % 10 === 0) await told(approver, 1, "busy")
+    }
+    expect(await told(approver, 1, "busy")).toEqual(["stop"])
+    expect(await told(approver, 1, "other0")).toEqual(["deny"])
   })
 
   test("judge errors neither count nor reset", async () => {

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process"
-import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { createHash, randomBytes } from "node:crypto"
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { PatternError, expand, seatbeltPattern, type Walk } from "./paths.ts"
 import { levelOf, within, type Entry } from "./policy.ts"
@@ -22,11 +22,23 @@ function ancestors(entries: readonly Entry[]): string[] {
   return denied.some((entry) => entry.path === "/") ? [...rules, `(allow file-read-data (literal "/"))`, `(allow file-read-metadata (literal "/") (regex #"^/[^/]+$"))`] : rules
 }
 
+/** `deny` cuts off all network and unix sockets. `loopback` leaves this machine's own addresses, on macOS only: on Linux bubblewrap shares the whole network or none of it. */
+export const NETWORKS = ["allow", "deny", "loopback"] as const
+export type Network = (typeof NETWORKS)[number]
+
+const networkRules = (network: Network): string[] =>
+  network === "allow"
+    ? []
+    : [
+        "(deny network*)",
+        ...(network === "loopback" ? [`(allow network-outbound (remote ip "localhost:*"))`, `(allow network-bind (local ip "localhost:*"))`, `(allow network-inbound (local ip "localhost:*"))`] : []),
+      ]
+
 /** The command's start, which takes the named variables out of its environment. */
 const unset = (names: readonly string[]) => (names.length ? `/usr/bin/env ${names.map((name) => `-u ${POSIX_QUOTE(name)}`).join(" ")} ` : "")
 
 /** Everything is allowed, then each entry narrows its path. The last matching rule wins, so entries come least specific first. */
-export function seatbeltProfile(entries: readonly Entry[], held: readonly string[] = []): string {
+export function seatbeltProfile(entries: readonly Entry[], held: readonly string[] = [], network: Network = "allow"): string {
   const rules = entries.flatMap(({ path, level, glob }) => {
     const where = glob ? `(regex #"${seatbeltPattern(glob)}")` : `(subpath ${SBPL_QUOTE(path)})`
     if (level === "deny") return [`(deny file-read* file-write* file-link ${where})`]
@@ -34,10 +46,10 @@ export function seatbeltProfile(entries: readonly Entry[], held: readonly string
     return [`(allow file-read* file-write* file-link ${where})`]
   })
   const kept = held.length ? [`(deny file-write-unlink ${held.map((dir) => `(literal ${SBPL_QUOTE(dir)})`).join(" ")})`] : []
-  return ["(version 1)", "(allow default)", ...rules, ...ancestors(entries), ...kept, ""].join("\n")
+  return ["(version 1)", "(allow default)", ...rules, ...ancestors(entries), ...kept, ...networkRules(network), ""].join("\n")
 }
 
-/** Directories whose move or deletion would carry a protected path out of reach of its entry. `matched` says what a pattern matches now. */
+/** Directories whose move or deletion would carry a protected path out of reach of its entry. `matched` says what a pattern matches now, and a match that a more specific entry opens is no reason to hold its directory. */
 export function heldDirs(entries: readonly Entry[], matched: (entry: Entry) => readonly string[]): string[] {
   const dirs = new Set<string>()
   const up = (start: string) => {
@@ -50,7 +62,7 @@ export function heldDirs(entries: readonly Entry[], matched: (entry: Entry) => r
       continue
     }
     up(entry.glob.prefix)
-    for (const path of matched(entry)) up(dirname(path))
+    for (const path of matched(entry)) if (levelOf(path, entries) === entry.level) up(dirname(path))
   }
   return [...dirs].sort()
 }
@@ -84,7 +96,7 @@ export function withHolders(listed: readonly Entry[], policy: readonly Entry[]):
  * When `/` is denied the root starts empty and only what the entries open is bound into it.
  * A command gets its own process IDs and a /proc of its own, so it cannot see or read the environment of OpenCode or anything else of yours.
  */
-export function bwrapScript(shell: string, entries: readonly Entry[], drop: readonly string[] = []): string {
+export function bwrapScript(shell: string, entries: readonly Entry[], drop: readonly string[] = [], network: Network = "allow"): string {
   const empty = entries[0]?.path === "/" && entries[0].level === "deny"
   const used = empty ? entries.slice(1) : entries
   const open = (at: number, path: string) => !empty || used.slice(0, at).some((other) => other.level !== "deny" && within(path, other.path))
@@ -98,7 +110,7 @@ export function bwrapScript(shell: string, entries: readonly Entry[], drop: read
       return [`if [ -e ${p} ]; then set -- ${bind} ${p} ${p} "$@"; fi`]
     })
   const streams = empty ? [["fd", "fd"], ...["stdin", "stdout", "stderr"].map((name, fd) => [`fd/${fd}`, name])].map(([from, name]) => `set -- --symlink /proc/self/${from} /dev/${name} "$@"`) : []
-  return ["#!/bin/sh", `set -- -- ${POSIX_QUOTE(shell)} "$@"`, ...mounts, ...streams, `exec ${unset(drop)}bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent --unshare-pid --proc /proc "$@"`, ""].join("\n")
+  return ["#!/bin/sh", `set -- -- ${POSIX_QUOTE(shell)} "$@"`, ...mounts, ...streams, `exec ${unset(drop)}bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent ${network === "deny" ? "--unshare-net " : ""}--unshare-pid --proc /proc "$@"`, ""].join("\n")
 }
 
 export interface SandboxOptions {
@@ -107,6 +119,7 @@ export interface SandboxOptions {
   platform?: NodeJS.Platform
   /** Variables the command does not inherit. */
   drop?: readonly string[]
+  network?: Network
   /** How patterns are listed on Linux, where the kernel cannot match them. */
   walk?: Walk
   now?: () => number
@@ -121,7 +134,8 @@ export interface Problem {
 const REMEMBER_MS = 15_000
 
 export interface Sandbox {
-  wrapper(shell: string): string
+  /** The script to run in place of `shell`. `more` names variables to drop besides those the sandbox was made with, for ones that appeared since. */
+  wrapper(shell: string, more?: readonly string[]): string
   probe(): Problem | undefined
   /** What is protected less well than it should be, such as a pattern too big to list on macOS. */
   gaps(): string[]
@@ -129,17 +143,47 @@ export interface Sandbox {
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 12)
 
+/** Scripts a session has not used for this long are removed. Each use touches its script, so one a running session holds stays. */
+const STALE_MS = 30 * 24 * 60 * 60 * 1000
+
+function prune(dir: string, keep: string, now: number) {
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!/^(?:shell-.*\.sh|profile-.*\.sb)$/.test(name) || name === keep) continue
+      try {
+        if (now - statSync(join(dir, name)).mtimeMs > STALE_MS) unlinkSync(join(dir, name))
+      } catch {}
+    }
+  } catch {}
+}
+
+/** The script is written under another name and renamed into place, so a session starting at the same moment never runs half of it. */
 function put(dir: string, name: string, text: string, mode: number): string {
   const path = join(dir, name)
-  if (!existsSync(path)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    writeFileSync(path, text, { mode })
-    chmodSync(path, mode)
+  if (existsSync(path)) {
+    try {
+      const now = new Date()
+      utimesSync(path, now, now)
+    } catch {}
+    return path
   }
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+  try {
+    writeFileSync(temp, text, { mode })
+    chmodSync(temp, mode)
+    renameSync(temp, path)
+  } catch (error) {
+    try {
+      unlinkSync(temp)
+    } catch {}
+    throw error
+  }
+  prune(dir, name, Date.now())
   return path
 }
 
-export function createSandbox({ entries, dir, platform = process.platform, drop = [], walk, now = Date.now }: SandboxOptions): Sandbox {
+export function createSandbox({ entries, dir, platform = process.platform, drop = [], network = "allow", walk, now = Date.now }: SandboxOptions): Sandbox {
   const remembered = new Map<Entry, { at: number; keep: number; paths: string[] }>()
   const gaps = new Map<string, string>()
 
@@ -154,11 +198,14 @@ export function createSandbox({ entries, dir, platform = process.platform, drop 
     return known.paths
   }
 
-  const listed = (): Entry[] =>
-    entries.flatMap((entry) => {
+  /** A match that a more specific entry opens is left out, and so is an opening with nothing protected around it, since a mount there would keep the file from being renamed or removed. */
+  const listed = (): Entry[] => {
+    const all = entries.flatMap((entry) => {
       const { glob, ...plain } = entry
-      return glob ? list(entry).map((path) => ({ ...plain, path })) : [entry]
+      return glob ? list(entry).filter((path) => levelOf(path, entries) === entry.level).map((path) => ({ ...plain, path })) : [entry]
     })
+    return all.filter((entry) => entry.level !== "read-write" || all.some((other) => other !== entry && other.level !== "read-write" && within(entry.path, other.path)))
+  }
 
   /** On macOS the kernel matches patterns, so the list only picks directories to keep in place. */
   const held = () =>
@@ -173,18 +220,21 @@ export function createSandbox({ entries, dir, platform = process.platform, drop 
       }
     })
 
-  const script = (shell: string): string => {
+  const script = (shell: string, names: readonly string[]): string => {
     if (platform === "darwin") {
-      const profile = seatbeltProfile(entries, held())
+      const profile = seatbeltProfile(entries, held(), network)
       const path = put(dir, `profile-${hash(profile)}.sb`, profile, 0o600)
-      return `#!/bin/sh\nexec ${unset(drop)}/usr/bin/sandbox-exec -f ${POSIX_QUOTE(path)} ${POSIX_QUOTE(shell)} "$@"\n`
+      return `#!/bin/sh\nexec ${unset(names)}/usr/bin/sandbox-exec -f ${POSIX_QUOTE(path)} ${POSIX_QUOTE(shell)} "$@"\n`
     }
-    if (platform === "linux") return bwrapScript(shell, withHolders(listed(), entries), drop)
+    if (platform === "linux") {
+      if (network === "loopback") throw new PatternError('sandbox.network "loopback" is not available on Linux', 'Set sandbox.network to "deny" to cut off the network, or "allow" to leave it open.')
+      return bwrapScript(shell, withHolders(listed(), entries), names, network)
+    }
     throw new Error(`the sandbox supports macOS and Linux, not ${platform}`)
   }
 
-  const wrapper = (shell: string) => {
-    const text = script(shell)
+  const wrapper = (shell: string, more: readonly string[] = []) => {
+    const text = script(shell, more.length ? [...new Set([...drop, ...more])].sort() : drop)
     return put(dir, `shell-${hash(text)}.sh`, text, 0o700)
   }
 

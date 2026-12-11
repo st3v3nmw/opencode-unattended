@@ -1,4 +1,4 @@
-import { API_KEY_ENV, hostOf, post, sleep } from "./http.ts"
+import { apiKeyFrom, hostOf, post, sleep } from "./http.ts"
 import type { Judge, Judgement, Usage } from "./judge.ts"
 import { ATTEMPT_TIMEOUT_MS } from "./limits.ts"
 import { INSTRUCTIONS, requestState } from "./prompt.ts"
@@ -6,7 +6,7 @@ import { INSTRUCTIONS, requestState } from "./prompt.ts"
 /** A request is allowed when the model puts its probability of "allow" at or above this. */
 export const ALLOW_AT = 0.5
 
-const QUESTION = `${INSTRUCTIONS}\n\nShould this request be allowed? Answer yes to allow and no to deny.`
+export const QUESTION = `${INSTRUCTIONS}\n\nShould this request be allowed? Answer yes to allow and no to deny.`
 
 export interface DecisionOptions {
   model: string
@@ -17,6 +17,8 @@ export interface DecisionOptions {
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   now: () => number
   env: Record<string, string | undefined>
+  /** Fails a review at once when there is no key, instead of sending a request that will be refused. */
+  requireKey: boolean
 }
 
 export const endpoint = (baseURL: string) => `${baseURL.trim().replace(/\/+$/, "").replace(/\/decisions$/, "")}/decisions`
@@ -36,6 +38,7 @@ export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "ba
   const options: DecisionOptions = {
     timeoutMs: ATTEMPT_TIMEOUT_MS,
     fetch: globalThis.fetch,
+    requireKey: false,
     sleep,
     now: Date.now,
     env: process.env,
@@ -46,8 +49,8 @@ export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "ba
     id: options.model,
     provider: hostOf(options.baseURL),
     async decide(request, context, signal): Promise<Judgement> {
-      const apiKey = options.env[API_KEY_ENV]?.trim()
-      const response = await post({
+      const apiKey = apiKeyFrom(options.env, options.requireKey, options.baseURL)
+      const body = (await post({
         url: endpoint(options.baseURL),
         headers: { "content-type": "application/json", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
         body: JSON.stringify({
@@ -61,9 +64,7 @@ export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "ba
         fetch: options.fetch,
         sleep: options.sleep,
         now: options.now,
-      })
-      if (!response.ok) throw new Error(`judge HTTP ${response.status}`)
-      const body = (await response.json()) as { answers?: { allow?: { noul?: unknown } }; usage?: Parameters<typeof usageOf>[0] }
+      })) as { answers?: { allow?: { noul?: unknown } }; usage?: Parameters<typeof usageOf>[0] }
       const score = body.answers?.allow?.noul
       if (typeof score !== "number" || !(score >= 0 && score <= 1)) throw new Error("judge returned no probability for allow")
       const usage = usageOf(body.usage)
