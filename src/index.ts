@@ -9,6 +9,7 @@ import { MAX_TRACKED, RECENT_TOOL_CALLS, RECENT_TOOL_CALL_CHARS, USER_MESSAGES, 
 
 import { parseOptions, type Settings } from "./options.ts"
 import { startSandbox } from "./sandbox/setup.ts"
+import { removeSnapshot } from "./sandbox/snapshot.ts"
 import { SUGGEST_SKILL } from "./suggest/skill.ts"
 import { suggestTool } from "./suggest/tool.ts"
 
@@ -24,6 +25,8 @@ export default Plugin.define({
       throw new Error(`opencode-unattended: ${error instanceof Error ? error.message : String(error)}`)
     }
     const { stopAfter, dataDir, auditLog } = settings
+    const warning = judge.check?.()
+    if (warning) console.warn(`opencode-unattended: ${warning}`)
 
     let sandboxed = false
     let audit: ((entry: ApproverEntry) => void) | undefined
@@ -33,6 +36,7 @@ export default Plugin.define({
       audit = (entry) => write({ ...entry, directory: ctx.location.directory, ...(sandboxed && entry.action === "shell" && entry.effect === "allow" ? { sandboxed: true } : {}) })
     }
 
+    if (!settings.sandbox.enabled) removeSnapshot(dataDir, ctx.location.directory)
     const sandbox = settings.sandbox.enabled
       ? await startSandbox(ctx as never, settings, {
           refused: (tool, hit, sessionID) =>

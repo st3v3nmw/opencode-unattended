@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { AuditEntry } from "../../src/audit/audit.ts"
-import { byJudge, formatActions, formatJudges, monthly, parseWhen, summarize, top } from "../../src/audit/stats.ts"
+import { byJudge, formatActions, formatJudges, formatMonthly, monthly, parseWhen, summarize, top } from "../../src/audit/stats.ts"
 
 const at = (iso: string) => Date.parse(iso)
 
@@ -68,9 +68,9 @@ describe("stats", () => {
 
   test("breaks requests down by action, most frequent first", () => {
     expect(stats.byAction).toEqual([
-      { action: "shell", seen: 11, config: 2, sandbox: 0, judged: 9, asked: 6, denied: 1 },
-      { action: "edit", seen: 1, config: 1, sandbox: 0, judged: 0, asked: 0, denied: 0 },
-      { action: "read", seen: 1, config: 1, sandbox: 0, judged: 0, asked: 0, denied: 0 },
+      { action: "shell", seen: 11, config: 2, sandbox: 0, sandboxed: 0, judged: 9, asked: 6, denied: 1 },
+      { action: "edit", seen: 1, config: 1, sandbox: 0, sandboxed: 0, judged: 0, asked: 0, denied: 0 },
+      { action: "read", seen: 1, config: 1, sandbox: 0, sandboxed: 0, judged: 0, asked: 0, denied: 0 },
     ])
   })
 
@@ -82,6 +82,7 @@ describe("stats", () => {
       too_long: 1,
       deny_limit: 1,
       ask_limit: 0,
+      cached: 0,
       unavailable: 0,
       error: 1,
       unconfigured: 1,
@@ -121,13 +122,31 @@ describe("stats", () => {
 
     test("denies are counted per action, whoever decided", () => {
       expect(stats.byAction).toEqual([
-        { action: "shell", seen: 9, config: 2, sandbox: 0, judged: 7, asked: 0, denied: 7 },
-        { action: "read", seen: 1, config: 0, sandbox: 1, judged: 0, asked: 0, denied: 1 },
+        { action: "shell", seen: 9, config: 2, sandbox: 0, sandboxed: 0, judged: 7, asked: 0, denied: 7 },
+        { action: "read", seen: 1, config: 0, sandbox: 1, sandboxed: 0, judged: 0, asked: 0, denied: 1 },
       ])
     })
 
-    test("the judge table shows failures, outages included, and no prompts", () => {
-      expect(table(formatJudges(byJudge(now)))[0]).toMatchObject({ label: "m", JUDGED: "5", PROMPTED: "0.0%", FAILED: "40.0%" })
+    test("the judge table shows failures, outages included, and hides PROMPTED when zero", () => {
+      const rendered = formatJudges(byJudge(now))
+      expect(rendered).not.toContain("PROMPTED")
+      expect(table(rendered)[0]).toMatchObject({ label: "m", JUDGED: "5", ALLOWED: "20.0%", DENIED: "40.0%", FAILED: "40.0%" })
+    })
+
+    test("the action table shows SANDBOX when sandbox refusals exist, hides PROMPTED when zero, and reports sandboxed shell runs", () => {
+      const withSandboxed = [...now, config("shell", "allow", { sandboxed: true }), judged("allow", 50, { sandboxed: true })]
+      const rendered = formatActions(summarize(withSandboxed).byAction)
+      expect(rendered).toContain("SANDBOX")
+      expect(rendered).not.toContain("PROMPTED")
+      expect(rendered).toContain("% handled by")
+      expect(rendered).toContain("% outcome")
+      expect(rendered).toContain("sandboxed shell commands: 2/4 allowed (50.0%)")
+    })
+
+    test("the monthly table includes FAILED and hides PROMPTED when zero", () => {
+      const rendered = formatMonthly(monthly(now))
+      expect(rendered).not.toContain("PROMPTED")
+      expect(table(rendered)[0]).toMatchObject({ REQUESTS: "10", ALLOWED: "14.3%", DENIED: "42.9%", FAILED: "42.9%" })
     })
   })
 
@@ -137,11 +156,13 @@ describe("stats", () => {
 
   describe("action table", () => {
     test("actions beyond the limit fold into others, and the total covers every action", () => {
-      const out = table(formatActions(stats.byAction, 1))
+      const rendered = formatActions(stats.byAction, 1)
+      expect(rendered).not.toContain("SANDBOX")
+      const out = table(rendered)
       expect(out.map((row) => row.label)).toEqual(["shell", "others (2)", "TOTAL"])
-      expect(out[0]).toMatchObject({ REQUESTS: "11", CONFIG: "18.2%", SANDBOX: "0.0%", JUDGED: "81.8%", PROMPTED: "54.5%", DENIED: "9.1%" })
-      expect(out[1]).toMatchObject({ REQUESTS: "2", CONFIG: "100.0%", SANDBOX: "0.0%", JUDGED: "0.0%", PROMPTED: "0.0%", DENIED: "0.0%" })
-      expect(out[2]).toMatchObject({ REQUESTS: "13", CONFIG: "30.8%(4)", SANDBOX: "0.0%(0)", JUDGED: "69.2%(9)", PROMPTED: "46.2%(6)", DENIED: "7.7%(1)" })
+      expect(out[0]).toMatchObject({ REQUESTS: "11", CONFIG: "18.2%", JUDGED: "81.8%", PROMPTED: "54.5%", DENIED: "9.1%" })
+      expect(out[1]).toMatchObject({ REQUESTS: "2", CONFIG: "100.0%", JUDGED: "0.0%", PROMPTED: "0.0%", DENIED: "0.0%" })
+      expect(out[2]).toMatchObject({ REQUESTS: "13", CONFIG: "30.8%(4)", JUDGED: "69.2%(9)", PROMPTED: "46.2%(6)", DENIED: "7.7%(1)" })
     })
   })
 })
@@ -265,8 +286,10 @@ describe("parseWhen", () => {
     expect(parseWhen("90m", now)).toBe(at("2026-11-17T10:30:00Z"))
   })
 
-  test("dates are absolute", () => {
+  test("dates are absolute, and inclusive extends date-only strings to end of day", () => {
     expect(parseWhen("2026-11-01", now)).toBe(at("2026-11-01T00:00:00Z"))
+    expect(parseWhen("2026-11-01", now, { inclusive: true })).toBe(at("2026-11-01T23:59:59.999Z"))
+    expect(parseWhen("2026-11-01T12:00:00Z", now, { inclusive: true })).toBe(at("2026-11-01T12:00:00Z"))
   })
 
   test("anything else is rejected with the accepted forms", () => {

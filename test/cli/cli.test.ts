@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync } from "node:fs"
+import { mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createWriter } from "../../src/audit/audit.ts"
+import { writeSnapshot } from "../../src/sandbox/snapshot.ts"
 
 const index = join(import.meta.dir, "..", "..", "cli", "index.ts")
 
@@ -14,8 +16,11 @@ function run(args: string[], cwd = scratch()) {
 }
 
 describe("the command line", () => {
-  test("names its commands, and refuses one it does not have", () => {
+  test("names its commands, prints version, and refuses unknown commands", () => {
     expect(run(["--help"]).out).toContain("policy")
+    const { version } = JSON.parse(readFileSync(join(import.meta.dir, "..", "..", "package.json"), "utf8")) as { version: string }
+    expect(run(["--version"])).toEqual({ code: 0, out: `${version}\n`, err: "" })
+    expect(run(["-v"])).toEqual({ code: 0, out: `${version}\n`, err: "" })
     const unknown = run(["nope"])
     expect(unknown.code).toBe(1)
     expect(unknown.err).toContain('unknown command "nope"')
@@ -28,17 +33,41 @@ describe("the command line", () => {
     expect([missing.code, missing.err]).toEqual([1, "--data-dir needs a value\n"])
   })
 
-  test("stats says when there is nothing to report, and takes --name=value", () => {
+  test("stats says when there is nothing to report, names --project, validates inverted ranges, and takes --name=value", () => {
     const dir = scratch()
     const result = run(["stats", `--data-dir=${dir}`, "--limit=3"])
     expect(result.code).toBe(0)
     expect(result.out).toContain("no audit entries")
+    const filtered = run(["stats", `--data-dir=${dir}`, "--project", "api"])
+    expect(filtered.out).toContain('matching project "api"')
+    const inverted = run(["stats", `--data-dir=${dir}`, "--since", "2026-12-01", "--until", "2026-11-01"])
+    expect(inverted.code).toBe(1)
+    expect(inverted.err).toContain("--since must be earlier than --until")
   })
 
-  test("policy says when no sandbox has started", () => {
-    const result = run(["policy", "--data-dir", scratch()])
+  test("stats --top respects --limit and prints the active window", () => {
+    const dir = scratch()
+    const write = createWriter(dir)
+    const now = Date.now()
+    for (const cmd of ["a", "b", "c"]) {
+      write({ time: now, sessionID: "s", directory: "/work/api", action: "shell", resources: [cmd], effect: "deny", by: "judge", judge: "m", latency: 100 })
+    }
+    const result = run(["stats", "--data-dir", dir, "--top", "deny", "--limit", "2", "--project", "api"])
     expect(result.code).toBe(0)
-    expect(result.out).toContain("no policy found")
+    expect(result.out).toContain("project: api")
+    const topLines = result.out.split("top deny:\n")[1]!.trim().split("\n")
+    expect(topLines).toHaveLength(2)
+  })
+
+  test("policy says when no sandbox has started, and distinguishes an unmatched --project", () => {
+    const dir = scratch()
+    const empty = run(["policy", "--data-dir", dir])
+    expect(empty.code).toBe(0)
+    expect(empty.out).toContain("no policy found")
+    writeSnapshot(dir, { project: "/work/api", time: Date.now(), active: true, entries: [] })
+    const missed = run(["policy", "--data-dir", dir, "--project", "web"])
+    expect(missed.code).toBe(0)
+    expect(missed.out).toContain('no policy matches project "web"')
   })
 
   test("suggest runs for someone with no global config, rather than failing to read one", () => {

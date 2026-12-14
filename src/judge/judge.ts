@@ -54,6 +54,8 @@ export class JudgeUnavailable extends Error {
 export interface Judge {
   readonly id: string
   readonly provider?: string
+  /** Optional startup check that returns a warning if reviews are likely to fail (for example, a missing API key). */
+  check?(): string | undefined
   decide(request: Request, context: JudgeContext, signal?: AbortSignal): Promise<Judgement>
 }
 

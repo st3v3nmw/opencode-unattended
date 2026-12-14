@@ -53,6 +53,13 @@ describe("approver", () => {
     expect(review.message).toBe(`That wipes the home directory. ${SUFFIX}`)
   })
 
+  test("a deny without terminal punctuation gets a period before the follow-up", async () => {
+    const { approver } = setup({ verdict: "deny", reason: "Needs approval" })
+    expect((await approver.review("s", shell("git push"))).message).toBe(`Needs approval. ${SUFFIX}`)
+    const { approver: limited } = setup({ verdict: "deny", reason: "Needs approval" }, { stopAfter: 1 })
+    expect((await limited.review("s", shell("git push"))).message).toContain("Needs approval. Stop now.")
+  })
+
   test("a deny with no reason still says something", async () => {
     const { approver } = setup("deny")
     expect((await approver.review("s", shell("rm -rf /"))).message).toBe(`This is not something to do unattended. ${SUFFIX}`)
@@ -358,12 +365,12 @@ describe("audit", () => {
     expect(typeof entry.latency).toBe("number")
   })
 
-  test("a cached refusal is recorded as a deny without a judge or latency", async () => {
+  test("a cached refusal is recorded as a plugin deny with reason cached, without a judge or latency", async () => {
     const entries: ApproverEntry[] = []
     const { approver } = setup("deny", { audit: (e) => entries.push(e), stopAfter: 99 })
     await approver.review("s", shell("git push"))
     await approver.review("s", shell("git push"))
-    expect(entries[1]).toMatchObject({ effect: "deny", by: "judge", resources: ["git push"] })
+    expect(entries[1]).toMatchObject({ effect: "deny", by: "plugin", reason: "cached", resources: ["git push"] })
     expect(entries[1]).not.toHaveProperty("judge")
     expect(entries[1]).not.toHaveProperty("latency")
   })

@@ -148,7 +148,7 @@ describe.each(ACTIONS)("an ask for %s", (action, resources) => {
     expect(seen).toHaveLength(1)
     expect(seen[0]!.request).toMatchObject({ action, resources })
     if (verdict === "deny") {
-      expect(result.message).toBe("because deny Do not reach the same effect another way. If it is essential, stop and tell the user what you need and why.")
+      expect(result.message).toBe("because deny. Do not reach the same effect another way. If it is essential, stop and tell the user what you need and why.")
     }
   })
 
@@ -204,6 +204,21 @@ describe("plugin setup", () => {
 
   test("refuses an unregistered provider", async () => {
     await expect(setup({ judge: { provider: "nope" } })).rejects.toThrow('Unknown judge.provider "nope"')
+  })
+
+  test("warns at startup when openrouter has no API key", async () => {
+    const previous = process.env.OPENCODE_UNATTENDED_API_KEY
+    delete process.env.OPENCODE_UNATTENDED_API_KEY
+    const warnings: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    try {
+      await load({}, { options: { judge: { provider: "openrouter", model: "a/b" } } })
+      expect(warnings.some((w) => w.includes("OPENCODE_UNATTENDED_API_KEY is not set"))).toBe(true)
+    } finally {
+      console.warn = origWarn
+      if (previous !== undefined) process.env.OPENCODE_UNATTENDED_API_KEY = previous
+    }
   })
 })
 

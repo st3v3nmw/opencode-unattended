@@ -53,6 +53,7 @@ export interface PostOptions {
   fetch: typeof fetch
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   now: () => number
+  warn?: (message: string) => void
 }
 
 /** The wait before attempt `attempt + 1`, or undefined when there is no time left. It doubles, is cut to what remains, and a server's Retry-After is believed unless it asks for more than remains. */
@@ -66,7 +67,8 @@ export function nextWait(attempt: number, remainingMs: number, retryAfterMs?: nu
 /** Retries a limited or struggling service until `retryForMs` has passed, and returns the JSON of the first good reply. The last attempt starts a full timeout before then. Reading the reply is part of the attempt, so a connection that drops halfway is tried again. Rejects with JudgeUnavailable once the time is spent, and with a plain error for a reply that is no use however often it is asked for. */
 export async function post(options: PostOptions): Promise<unknown> {
   const { signal } = options
-  const lastStart = options.now() + (options.retryForMs ?? RETRY_FOR_MS) - options.timeoutMs
+  const retryForMs = options.retryForMs ?? RETRY_FOR_MS
+  const lastStart = options.now() + retryForMs - options.timeoutMs
   for (let attempt = 0; ; attempt++) {
     const timeout = AbortSignal.timeout(options.timeoutMs)
     let failure: string
@@ -101,6 +103,10 @@ export async function post(options: PostOptions): Promise<unknown> {
     const wait = nextWait(attempt, lastStart - options.now(), retryAfter)
     if (wait === undefined) {
       throw new JudgeUnavailable(retryAfter !== undefined ? `${failure} (retry after ${Math.ceil(retryAfter / 1000)}s)` : failure)
+    }
+    if (attempt === 0) {
+      const budget = retryForMs >= 60_000 ? `${Math.ceil(retryForMs / 60_000)}m` : `${Math.ceil(retryForMs / 1000)}s`
+      options.warn?.(`opencode-unattended: ${failure}; retrying for up to ${budget} (next try in ${Math.ceil(wait / 1000)}s)`)
     }
     await options.sleep(wait, signal)
   }

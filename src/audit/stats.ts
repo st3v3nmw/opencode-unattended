@@ -8,6 +8,8 @@ export interface ActionStats {
   seen: number
   config: number
   sandbox: number
+  /** Shell commands that ran inside the sandbox. */
+  sandboxed: number
   /** Your config asked, so the plugin took over: the judge answered or the plugin fell back. */
   judged: number
   /** How many of them ended with you being prompted. Only entries from earlier versions, which could prompt. */
@@ -19,6 +21,7 @@ export interface Stats {
   seen: number
   config: number
   sandbox: number
+  sandboxed: number
   judged: number
   prompted: number
   handled: number
@@ -41,17 +44,22 @@ export function summarize(entries: readonly AuditEntry[]): Stats {
   const latencies: number[] = []
   let config = 0
   let sandbox = 0
+  let sandboxed = 0
   let judged = 0
   let prompted = 0
   let handled = 0
 
   for (const entry of entries) {
-    const row = actions.get(entry.action) ?? { action: entry.action, seen: 0, config: 0, sandbox: 0, judged: 0, asked: 0, denied: 0 }
+    const row = actions.get(entry.action) ?? { action: entry.action, seen: 0, config: 0, sandbox: 0, sandboxed: 0, judged: 0, asked: 0, denied: 0 }
     actions.set(entry.action, row)
     row.seen++
     if (entry.effect === "ask") row.asked++
     else handled++
     if (entry.effect === "deny") row.denied++
+    if (entry.sandboxed) {
+      sandboxed++
+      row.sandboxed++
+    }
 
     if (entry.by === "config") {
       config++
@@ -74,6 +82,7 @@ export function summarize(entries: readonly AuditEntry[]): Stats {
     seen: entries.length,
     config,
     sandbox,
+    sandboxed,
     judged,
     prompted,
     handled,
@@ -158,13 +167,14 @@ export function top(entries: readonly AuditEntry[], kind: "ask" | "deny" | "erro
     .slice(0, limit)
 }
 
-/** `30d`, `4w` and `12h` mean that long before `now`; anything else must be a date such as `2026-11-01`. */
-export function parseWhen(text: string, now: number): number {
-  const ago = parseDuration(text)
+/** `30d`, `4w` and `12h` mean that long before `now`; anything else must be a date such as `2026-11-01`. With `inclusive`, a date-only string means the end of that UTC day. */
+export function parseWhen(text: string, now: number, { inclusive = false }: { inclusive?: boolean } = {}): number {
+  const trimmed = text.trim()
+  const ago = parseDuration(trimmed)
   if (ago !== undefined) return now - ago
-  const time = Date.parse(text)
+  const time = Date.parse(trimmed)
   if (Number.isNaN(time)) throw new Error(`cannot read "${text}": use 30d, 4w, 12h or a date like 2026-11-01`)
-  return time
+  return inclusive && /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? time + 86_400_000 - 1 : time
 }
 
 const rate = (part: number, whole: number) => (whole ? `${((part / whole) * 100).toFixed(1)}%` : "-")
@@ -180,30 +190,54 @@ const sumActions = (action: string, rows: readonly ActionStats[]): ActionStats =
       seen: sum.seen + row.seen,
       config: sum.config + row.config,
       sandbox: sum.sandbox + row.sandbox,
+      sandboxed: sum.sandboxed + row.sandboxed,
       judged: sum.judged + row.judged,
       asked: sum.asked + row.asked,
       denied: sum.denied + row.denied,
     }),
-    { action, seen: 0, config: 0, sandbox: 0, judged: 0, asked: 0, denied: 0 },
+    { action, seen: 0, config: 0, sandbox: 0, sandboxed: 0, judged: 0, asked: 0, denied: 0 },
   )
 
-/** The busiest `limit` actions (0 for all), the rest folded into `others`, then a total. */
+/** The busiest `limit` actions (0 for all), the rest folded into `others`, then a total. Handler and outcome shares are grouped separately, and optional columns appear only when present. */
 export function formatActions(rows: readonly ActionStats[], limit = 8): string {
   const fold = limit > 0 && rows.length > limit + 1
   const shown = fold ? [...rows.slice(0, limit), sumActions(`others (${rows.length - limit})`, rows.slice(limit))] : [...rows]
   if (rows.length > 1) shown.push(sumActions("TOTAL", rows))
 
+  const hasSandbox = rows.some((r) => r.sandbox > 0)
+  const hasPrompted = rows.some((r) => r.asked > 0)
+  const handlers: { header: string; pick: (a: ActionStats) => number }[] = [
+    { header: "CONFIG", pick: (a) => a.config },
+    { header: "JUDGED", pick: (a) => a.judged },
+    ...(hasSandbox ? [{ header: "SANDBOX", pick: (a: ActionStats) => a.sandbox }] : []),
+  ]
+  const outcomes: { header: string; pick: (a: ActionStats) => number }[] = [
+    { header: "DENIED", pick: (a) => a.denied },
+    ...(hasPrompted ? [{ header: "PROMPTED", pick: (a: ActionStats) => a.asked }] : []),
+  ]
+  const columns = [...handlers, ...outcomes]
+  const headers = ["REQUESTS", ...columns.map((c) => c.header)]
+
   const name = Math.max(6, ...shown.map((a) => a.action.length))
-  const headers = ["REQUESTS", "CONFIG", "SANDBOX", "JUDGED", "PROMPTED", "DENIED"]
   const measure = rows.length > 1 ? (i: number) => (i === shown.length - 1 ? share : rate) : () => rate
   const body = shown.map((a, i) => {
     const show = measure(i)
-    return [String(a.seen), show(a.config, a.seen), show(a.sandbox, a.seen), show(a.judged, a.seen), show(a.asked, a.seen), show(a.denied, a.seen)]
+    return [String(a.seen), ...columns.map((c) => show(c.pick(a), a.seen))]
   })
   const widths = headers.map((h, i) => Math.max(h.length, ...body.map((cells) => cells[i]!.length)) + 4)
   const row = (label: string, cells: string[]) => label.padEnd(name + 2) + cells.map((c, i) => c.padStart(widths[i]!)).join("")
-  const groups = " ".repeat(name + 2 + widths[0]!) + span("% of requests", widths.slice(1).reduce((sum, width) => sum + width, 0))
-  return [groups.trimEnd(), row("ACTION", headers), ...shown.map((a, i) => row(a.action, body[i]!))].join("\n")
+  const handlerWidth = widths.slice(1, 1 + handlers.length).reduce((sum, width) => sum + width, 0)
+  const outcomeWidth = widths.slice(1 + handlers.length).reduce((sum, width) => sum + width, 0)
+  const groups = " ".repeat(name + 2 + widths[0]!) + span("% handled by", handlerWidth) + span("% outcome", outcomeWidth)
+
+  const lines = [groups.trimEnd(), row("ACTION", headers), ...shown.map((a, i) => row(a.action, body[i]!))]
+  const totalSandboxed = rows.reduce((sum, r) => sum + r.sandboxed, 0)
+  if (totalSandboxed > 0) {
+    const shell = rows.find((r) => r.action === "shell")
+    const allowedShell = shell ? shell.seen - shell.denied - shell.asked : totalSandboxed
+    lines.push(`sandboxed shell commands: ${totalSandboxed}/${allowedShell} allowed (${rate(totalSandboxed, allowedShell)})`)
+  }
+  return lines.join("\n")
 }
 
 const monthName = (month: string) => {
@@ -213,36 +247,48 @@ const monthName = (month: string) => {
 
 const latencyCells = (latency: Stats["latency"]) => [cell(latency ? seconds(latency.p50) : "-", 7), cell(latency ? seconds(latency.p95) : "-", 7)]
 
-const MONTH_COLUMNS = [9, 8, 8, 7, 8, 7, 9, 7, 7]
+const failedOf = (o: Stats["outcomes"]) => o.error + o.unavailable + o.unconfigured + o.unparsed
 
 /** One row per month, plus a `total` row when there is more than one. Shares of requests show their count in parentheses. */
 export function formatMonthly(rows: readonly MonthStats[], total?: Stats): string {
   const lines: [string, Stats][] = rows.map(({ month, stats }) => [monthName(month), stats])
   if (total && rows.length > 1) lines.push(["TOTAL", total])
 
+  const hasPrompted = lines.some(([, stats]) => stats.seen > stats.handled || stats.prompted > 0)
   const promptedShare = (stats: Stats) => share(stats.seen - stats.handled, stats.seen)
   const judgedShare = (stats: Stats) => share(stats.judged, stats.seen)
-  const [label, seen, , , allowed, denied, prompted, p50, p95] = MONTH_COLUMNS as [number, number, number, number, number, number, number, number, number]
-  const asked = Math.max(8, ...lines.map(([, stats]) => promptedShare(stats).length)) + 3
+
+  const label = 9
+  const seen = 8
+  const asked = hasPrompted ? Math.max(8, ...lines.map(([, stats]) => promptedShare(stats).length)) + 3 : 0
   const judged = Math.max(7, ...lines.map(([, stats]) => judgedShare(stats).length)) + 3
+  const allowed = 8
+  const denied = 7
+  const prompted = hasPrompted ? 9 : 0
+  const failed = 7
+  const p50 = 7
+  const p95 = 7
 
   const lead = (width: number, header: string) => width - header.length
-  const first = lead(asked, "PROMPTED")
+  const first = hasPrompted ? lead(asked, "PROMPTED") : lead(judged, "JUDGED")
+  const reqSpan = hasPrompted ? asked + 1 + judged - first : judged - first
   const second = lead(allowed, "ALLOWED")
+  const judgedSpan = allowed + 1 + denied + (hasPrompted ? 1 + prompted : 0) + 1 + failed - second
   const groups =
-    " ".repeat(label + seen + 2 + first) +
-    span("% of requests", asked + 1 + judged - first) +
+    " ".repeat(label + 1 + seen + 1 + first) +
+    span("% of requests", reqSpan) +
     " " +
     " ".repeat(second) +
-    span("% of judged", allowed + denied + prompted + 2 - second)
+    span("% of judged", judgedSpan)
   const header = [
     "MONTH".padEnd(label),
     cell("REQUESTS", seen),
-    cell("PROMPTED", asked),
+    ...(hasPrompted ? [cell("PROMPTED", asked)] : []),
     cell("JUDGED", judged),
     cell("ALLOWED", allowed),
     cell("DENIED", denied),
-    cell("PROMPTED", prompted),
+    ...(hasPrompted ? [cell("PROMPTED", prompted)] : []),
+    cell("FAILED", failed),
     cell("P50", p50),
     cell("P95", p95),
   ]
@@ -251,11 +297,12 @@ export function formatMonthly(rows: readonly MonthStats[], total?: Stats): strin
     return [
       name.padEnd(label),
       cell(stats.seen, seen),
-      cell(promptedShare(stats), asked),
+      ...(hasPrompted ? [cell(promptedShare(stats), asked)] : []),
       cell(judgedShare(stats), judged),
       cell(rate(o.allow, n), allowed),
       cell(rate(o.deny, n), denied),
-      cell(rate(stats.prompted, n), prompted),
+      ...(hasPrompted ? [cell(rate(stats.prompted, n), prompted)] : []),
+      cell(rate(failedOf(o), n), failed),
       ...latencyCells(latency),
     ].join(" ")
   }
@@ -279,20 +326,31 @@ export function formatJudges(rows: readonly JudgeStats[], total?: Stats): string
     }))
     .sort((a, b) => Number(a.unknown) - Number(b.unknown) || b.total - a.total || a.heading.localeCompare(b.heading))
 
+  const hasPrompted = rows.some((row) => row.stats.prompted > 0) || (total?.prompted ?? 0) > 0
   const width = Math.max(title.length, ...groups.flatMap((group) => group.models.map((row) => indent.length + row.model.length)), folded?.model.length ?? 0)
-  const header = [title.padEnd(width), cell("JUDGED", 7), cell("ALLOWED", 8), cell("DENIED", 7), cell("PROMPTED", 9), cell("FAILED", 7), cell("P50", 7), cell("P95", 7)]
+  const header = [
+    title.padEnd(width),
+    cell("JUDGED", 7),
+    cell("ALLOWED", 8),
+    cell("DENIED", 7),
+    ...(hasPrompted ? [cell("PROMPTED", 9)] : []),
+    cell("FAILED", 7),
+    cell("P50", 7),
+    cell("P95", 7),
+  ]
   const line = (label: string, { outcomes: o, judged, prompted, latency }: Stats) =>
     [
       label.padEnd(width),
       cell(judged, 7),
       cell(rate(o.allow, judged), 8),
       cell(rate(o.deny, judged), 7),
-      cell(rate(prompted, judged), 9),
+      ...(hasPrompted ? [cell(rate(prompted, judged), 9)] : []),
       cell(rate(o.error + o.unavailable, judged), 7),
       ...latencyCells(latency),
     ].join(" ")
 
-  const label = (" ".repeat(width + 1 + 7 + 1) + span("% of judged", 8 + 1 + 7 + 1 + 9 + 1 + 7)).trimEnd()
+  const judgedSpan = 8 + 1 + 7 + (hasPrompted ? 1 + 9 : 0) + 1 + 7
+  const label = (" ".repeat(width + 1 + 7 + 1) + span("% of judged", judgedSpan)).trimEnd()
   const lines = [label, header.join(" ")]
   for (const group of groups) {
     lines.push(group.heading)

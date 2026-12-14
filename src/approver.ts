@@ -45,9 +45,11 @@ interface Session {
   turnedBack: Map<string, Cached>
 }
 
+const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`)
+
 const refusalFor = (why: string): Refusal => ({
   why,
-  message: `${why || "This is not something to do unattended."} Do not reach the same effect another way. If it is essential, stop and tell the user what you need and why.`,
+  message: `${why ? sentence(why) : "This is not something to do unattended."} Do not reach the same effect another way. If it is essential, stop and tell the user what you need and why.`,
 })
 
 const STOP = "Stop now. Tell the user in chat what you are trying to do and why, and wait for their reply."
@@ -109,7 +111,7 @@ export function createApprover({ judge, audit, stopAfter = 5, now = Date.now }: 
         session.consecutiveDenies++
         if (session.consecutiveDenies >= stopAfter) {
           plugin("deny_limit", { ...info, ...(refusal.why ? { why: refusal.why } : {}) })
-          return { decision: "deny", message: `${refusal.why || "This is not something to do unattended."} ${STOP}` }
+          return { decision: "deny", message: `${refusal.why ? sentence(refusal.why) : "This is not something to do unattended."} ${STOP}` }
         }
         write("deny", { ...info, ...entry })
         return { decision: "deny", message: refusal.message }
@@ -123,7 +125,7 @@ export function createApprover({ judge, audit, stopAfter = 5, now = Date.now }: 
 
       const key = keyOf(request)
       const earlier = session.turnedBack.get(key)
-      if (earlier && earlier.basis === basis) return turnBack(earlier, {}, entryFor(earlier))
+      if (earlier && earlier.basis === basis) return turnBack(earlier, {}, { by: "plugin", reason: "cached", ...entryFor(earlier) })
       session.turnedBack.delete(key)
 
       const started = now()

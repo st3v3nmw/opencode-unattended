@@ -1,13 +1,22 @@
 # opencode-unattended
 
-Automated permission approval for OpenCode, so your agent keeps working while you're away.
+Automated permission approval and optional OS sandboxing for OpenCode, so your agent keeps working while you are away.
 
-When a request matches an `ask` rule, OpenCode stops and waits for you to respond. You can allow everything to get rid of the wait, but then nothing is checked. This plugin sends each `ask` to a second model, the reviewer, instead. It approves what is safe for the task at hand.
+When a tool call matches an `ask` rule, OpenCode pauses and waits for you. Setting everything to `allow` removes the pause, but leaves nothing checked. This plugin adds two layers on top of your static permission rules: a second model (the reviewer) that judges every `ask` request against your conversation, and an optional OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) that limits what allowed commands and file tools can reach.
 
-In one real-world log of 3,905 requests, permission rules handled 3,382, the reviewer judged 523, and only one reached the user. With Claude Haiku and no prompt caching, reviews cost about $0.30 per thousand.
-## Install
+In one real-world log of 3,905 requests, static rules handled 3,382, the reviewer judged 523, and reviews cost roughly $0.20 to $0.30 per thousand calls with Claude Haiku (even without prompt caching).
 
-Add the plugin to your OpenCode config, for example `~/.config/opencode/opencode.jsonc`. OpenCode fetches it from npm on the next start. It requires OpenCode 2.x and Bun.
+## Quick start
+
+Requires OpenCode 2.x (`@opencode/plugin >=2.3.0 <3`) and Bun 1.2+.
+
+1. **Export your reviewer API key** (required for OpenRouter; optional for local servers that need no auth):
+
+```sh
+export OPENCODE_UNATTENDED_API_KEY="sk-or-..."
+```
+
+2. **Add the plugin** to your OpenCode config (for example `~/.config/opencode/opencode.jsonc`). OpenCode fetches it from npm on the next start:
 
 ```jsonc
 {
@@ -25,9 +34,9 @@ Add the plugin to your OpenCode config, for example `~/.config/opencode/opencode
 }
 ```
 
-The reviewer is a model reached through `judge.provider`, and `judge.provider` and `judge.model` are required. Without them the plugin fails to load. `openrouter` needs nothing else. For any other OpenAI-compatible chat completions endpoint, such as a local llama.cpp or Ollama server, use `"provider": "openai-compatible"` and add `judge.baseURL`. The key comes from the `OPENCODE_UNATTENDED_API_KEY` environment variable. `openrouter` fails every review without it, and a local server that needs none can go without. `judge.baseURL` must be an `http` or `https` URL.
+For a local OpenAI-compatible server such as Ollama or llama.cpp, set `"provider": "openai-compatible"` and add `"baseURL"` (for example `"http://localhost:11434/v1"`). See [Model benchmarks](eval/README.md) to compare accuracy, latency, and cost across 20 models, and [Configuration](docs/configuration.md) for all options including decision models and prompt caching.
 
-The reviewer only sees requests that end in `ask`, so send `shell`, `webfetch` and `external_directory` to it by default and add `allow` and `deny` rules for what you already know. The last matching rule wins, so exceptions follow the broad rule:
+3. **Configure starter permissions**. The reviewer only sees requests whose final effect is `ask`. Because the last matching rule wins, put specific `allow` and `deny` rules after broad `ask` rules, and sensitive-file exceptions last:
 
 ```jsonc
 "permissions": [
@@ -46,85 +55,119 @@ The reviewer only sees requests that end in `ask`, so send `shell`, `webfetch` a
 ]
 ```
 
-The last rule asks again for `.env` files, because it comes after the allows for `read` and `edit`. Add anything else you want pre-approved. `suggest` (below) finds more allow rules as you go.
-
 ## How it works
 
-OpenCode checks the permission rules you've configured first. A request one of them allows or denies never reaches the reviewer.
+1. **Static rules run first.** Any request your `permissions` allow or deny never reaches the reviewer.
+2. **The reviewer judges `ask` requests.** It sees the request (full command line for `shell`, resources for other actions), your last 5 messages, and the agent's last 10 finished tool calls (inputs only, never tool outputs). Only your messages count as instructions; text inside commands or files cannot grant approval.
+3. **Allow or turn back, never wait.** The reviewer responds with `allow` or `deny` plus a one-sentence reason. A denied request returns to the agent so it can change course instead of stalling an unattended session. After `judge.stopAfter` consecutive denials (default 5), the agent is told to stop and ask you in chat. An allow or a new message from you resets the count.
+4. **Outage resilience.** Transient reviewer failures (429, 5xx, timeouts, connection errors) retry with doubling pauses up to 5 minutes each for up to `judge.retryFor` (default `30m`), logging a warning on the first retry. Configuration errors such as a bad key or non-JSON reply fail immediately and tell the agent the request was not reviewed.
 
-The reviewer sees the request, your latest messages and the agent's recent tool calls. Your messages are the only instructions it takes. It allows or denies. A denied request goes back to the agent with the reason, and the agent reworks its approach or stops. The plugin never asks you anything, so a session you walked away from is not left waiting. After `judge.stopAfter` denials in a row, or when the reviewer can't be reached, the agent is told to stop and ask in chat. An unreachable reviewer is retried with doubling pauses for up to 30 minutes first.
+## Audit log, CLI, and allow-rule suggestions
 
-## Your rules over time
+Every decision (from your config, the reviewer, the plugin, or the sandbox) is written to a local monthly JSONL audit log under `~/.local/state/opencode-unattended`. Install the CLI with `bun add -g opencode-unattended`, or run it on demand with `bunx opencode-unattended`.
 
-Every decision, yours and the reviewer's, goes to a local audit log, with the reviewer's one-sentence reason. Install the CLI with `bun add -g opencode-unattended`, or run its commands with `bunx opencode-unattended`.
+### `stats`
 
-`stats` shows how many requests your rules handled, what the reviewer allowed, turned back or failed on, how many shell commands ran in the sandbox, and how long reviews took. For instance:
+Summarizes how requests were handled, denial and failure rates, model latency, monthly trends, and how many allowed shell commands ran inside the sandbox:
 
 ```
-$ opencode-unattended stats
-                                                % of requests
-ACTION                  REQUESTS          CONFIG         JUDGED    PROMPTED
-shell                       1811           75.4%          24.6%        0.1%
+$ opencode-unattended stats --since 30d
+2026-11-14 to 2026-12-14
+
+                                        % handled by              % outcome
+ACTION                  REQUESTS          CONFIG         JUDGED      DENIED
+shell                       1811           75.4%          24.6%        0.8%
 external_directory          1324           99.1%           0.9%        0.0%
 edit                         392           99.0%           1.0%        0.0%
 read                         220          100.0%           0.0%        0.0%
 webfetch                      65            6.2%          93.8%        0.0%
-grep                          46          100.0%           0.0%        0.0%
-subagent                      35          100.0%           0.0%        0.0%
-glob                           9          100.0%           0.0%        0.0%
-websearch                      3          100.0%           0.0%        0.0%
-TOTAL                       3905    86.6% (3382)    13.4% (523)    0.0% (1)
+TOTAL                       3812    86.3% (3289)    13.7% (523)    0.4% (14)
+sandboxed shell commands: 1796/1796 allowed (100.0%)
 
-                                                % of judged
-MODEL                         JUDGED  ALLOWED  DENIED  PROMPTED  FAILED     P50     P95
+                                          % of judged
+MODEL                         JUDGED  ALLOWED  DENIED  FAILED     P50     P95
 openrouter.ai
-  anthropic/claude-haiku-5.5     516    97.1%    2.7%      0.2%    0.0%    2.8s    5.3s
+  anthropic/claude-haiku-5.5     516    97.3%    2.7%    0.0%    2.8s    5.3s
 ```
 
-`suggest` lists the shell commands and webfetch origins the reviewer keeps allowing, as candidates for permanent allow rules:
+### `suggest` and the `suggest-allow-rules` skill
+
+`suggest` surfaces shell command prefixes and `webfetch` origins that the reviewer repeatedly allowed without denials or risky variants, showing both percentages and raw counts:
 
 ```
-$ opencode-unattended suggest
+$ opencode-unattended suggest --since 7d
 [shell]
 PATTERN              % OF JUDGED  % OF SESSIONS  EXAMPLE
-git log --oneline *        19.4%          30.0%  git log --oneline -5
-go test *                  16.7%          35.0%  go test ./pkg
-git diff --stat *           8.3%          20.0%  git diff --stat
-go vet *                    6.9%          15.0%  go vet ./cmd
-go doc *                    5.6%          15.0%  go doc net/http
+git log --oneline *   19.4% (14)      30.0% (6)  git log --oneline -5
+go test *             16.7% (12)      35.0% (7)  go test ./pkg
 
 [webfetch]
-PATTERN                      % OF JUDGED  % OF SESSIONS  EXAMPLE
-https://pkg.go.dev/*               35.5%          53.8%  https://pkg.go.dev/net/http
-https://go.dev/*                   19.4%          30.8%  https://go.dev/doc/effective_go
-https://docs.python.org/*           9.7%          15.4%  https://docs.python.org/3/library/os.html
-https://github.com/golang/*         9.7%          15.4%  https://github.com/golang/go/issues/12345
+PATTERN                     % OF JUDGED  % OF SESSIONS  EXAMPLE
+https://pkg.go.dev/*         35.5% (11)      53.8% (7)  https://pkg.go.dev/net/http
+https://github.com/golang/*   9.7% (3)       15.4% (2)  https://github.com/golang/go/issues/12345
 ```
 
-Every rule you add means one less request for the reviewer. `suggest` can't tell whether a rule is safe, so read each one before you paste it in.
+`suggest` cannot judge whether a pattern is safe, so inspect candidates before copying them into your config. When `auditLog.enabled` is `true`, the plugin also registers the `suggest-allow-rules` skill and `unattended_suggest` tool. Ask your agent in OpenCode, for example, "which shell commands from the last week could become allow rules?", and it will audit each candidate and return rules ready to paste (without editing your config).
 
-The bundled `suggest-allow-rules` skill does that review for you. Ask your agent, for example, "which shell commands from the last week could become allow rules?" It checks each candidate and replies with rules to paste into your config, which it never edits itself. The CLI doesn't need to be installed.
+### `policy`
 
-## Sandbox
+Prints the active sandbox policy, timestamp, network mode, and dropped environment variables per project:
 
-The reviewer decides whether a request is allowed. The sandbox limits what an allowed request can reach, and it is off unless `sandbox.enabled` is `true`. Shell commands run inside `sandbox-exec` on macOS or `bubblewrap` on Linux, and the file tools refuse the same paths. Everything is denied except what programs need to run. Writes go to the project, scratch and cache directories and the repository's git directories, with git hooks and config read-only. Your home directory, `.env` files (but not `.env.example`, `.env.sample`, `.env.template` or `.env.test`) and OpenCode's data are denied. The project's own `opencode.json`, `opencode.jsonc` and `.opencode` are read-only, since changing them changes the next session.
+```sh
+opencode-unattended policy
+```
 
-`sandbox.filesystem` maps a path to `deny`, `read-only` or `read-write`. A path may use `${project}`, `${home}`, `${config}`, `${data}`, `${state}`, `${cache}` and `${temp}`, and a pattern with `*`, `?` or a `**` segment. The most specific entry covering a path wins, and a `**` does not make a pattern more specific, so `${project}/.env` set to `read-write` overrides the default for the project's own `.env`. Where two entries are equally specific, the later layer wins: defaults, then `sandbox.filesystem`, then `projects`. `projects` maps a directory to its own `sandbox.filesystem` and `sandbox.env`, and the one naming the deepest directory around the project applies.
+## Optional sandbox
 
-Commands do not inherit credentials. Variables named like one, values shaped like a key, `SSH_AUTH_SOCK` and the reviewer's key are dropped. `sandbox.env` adds names or patterns to drop, and `!NAME` keeps one. `sandbox.network` is `allow` (the default), `deny`, or `loopback`, which reaches only this machine's own addresses and works on macOS only.
+The reviewer decides *whether* a request may run; the sandbox limits *what an allowed request can reach*. It is off by default and enabled with `"sandbox": { "enabled": true }`:
 
-If the sandbox can't start, every shell command and file tool call fails with the reason, and the agent is told to stop and report it. `opencode-unattended policy` shows what is protected in each project, as of its last start.
+```jsonc
+{
+  "package": "opencode-unattended",
+  "options": {
+    "judge": { "provider": "openrouter", "model": "anthropic/claude-haiku-5.5" },
+    "sandbox": {
+      "enabled": true,
+      "network": "allow",
+      "filesystem": {
+        "${project}/.env": "read-write"
+      },
+      "env": ["AWS_*", "!SSH_AUTH_SOCK"]
+    }
+  }
+}
+```
 
-On Linux the kernel can't match patterns, so `bubblewrap` is given each match that exists when a command starts. Two things follow. A file that doesn't exist yet cannot be protected, so a command can create `opencode.json` or `.opencode` where there was none, and the same goes for a new `.env`. A `**` pattern lists matches down to 8 directories, and a match deeper than that, or created in the last 15 seconds or so, is not masked. macOS has none of these gaps.
+With the sandbox enabled:
 
-## Options
+- Shell commands run inside `sandbox-exec` on macOS or `bubblewrap` on Linux, and OpenCode's file tools (`read`, `glob`, `grep`, `write`, `edit`, `patch`) enforce the same filesystem policy.
+- Everything is denied by default except system libraries/tools, your project directory, scratch/cache directories, and your repository's `.git` directories (with git hooks and config kept read-only). Your home directory, `.env` files (except `.env.example`, `.env.sample`, `.env.template`, `.env.test`), and OpenCode's data directory are denied; project OpenCode configs are read-only.
+- Credential-like environment variables, key-shaped values, `SSH_AUTH_SOCK`, and `OPENCODE_UNATTENDED_API_KEY` are scrubbed before commands run.
+- If the sandbox cannot start (for example missing `bubblewrap`, restricted Linux user namespaces, or starting OpenCode directly in `$HOME`), it fails closed: all shell commands and guarded file tools are refused with a diagnostic message and suggested fix.
 
-- `judge.modality`: `completion` (the default) for a model that writes its answer, or `decision` for one that scores yes/no questions, such as `typesafe/jev-1.14` on `openrouter`. A decision model returns a probability and no text, so the audit log records its score and a denied request goes back to the agent without a reason. It allows at 0.5 or above. `promptCache` doesn't apply to it.
-- `judge.promptCache`: set to `{ "ttl": "1h" }` to have the endpoint cache the system prompt. `ttl` is a duration, and the provider decides which ones it accepts. Off unless set.
-- `judge.stopAfter`: how many requests in a row the reviewer may deny before the agent is told to stop and ask in chat. An allow, or a new message from you, starts the count again. Default 5. It used to be `escalateAfter`, which still works.
-- `sandbox`: `{ "enabled": false, "filesystem": {}, "env": [], "network": "allow" }`, described above.
-- `projects`: per-directory `sandbox.filesystem` and `sandbox.env`, described above.
-- `auditLog.enabled`: `false` turns off the audit log, along with the suggestion tool and skill that read it. Default `true`.
-- `dataDir`: where the plugin keeps its files, including the audit log and the sandbox's scripts. Default `~/.local/state/opencode-unattended`. A relative path is taken from the directory OpenCode started in.
+See [Sandbox](docs/sandbox.md) for the full default path list, glob precedence rules, Linux vs macOS caveats, and the `grep` + `.env` behavior.
 
-The audit log keeps a bare `?` where a webfetch URL had a query string and `redacted` where it had a username, and never a password. `suggest` withholds origins whose requests carried either.
+## Options summary
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `judge.provider` | *required* | `"openrouter"` or `"openai-compatible"` |
+| `judge.model` | *required* | Reviewer model ID |
+| `judge.baseURL` | provider default | Endpoint URL (`http` or `https`); required for `openai-compatible` |
+| `judge.modality` | `"completion"` | `"completion"` (JSON verdict + reason) or `"decision"` (probability score, OpenRouter only) |
+| `judge.promptCache` | off | `{ "ttl": "1h" }` to cache the system prompt (completion modality only) |
+| `judge.stopAfter` | `5` | Consecutive denials before telling the agent to stop and ask in chat |
+| `judge.retryFor` | `"30m"` | How long to retry transient reviewer outages (for example `"5m"`, `"0s"`) |
+| `sandbox` | `{ "enabled": false }` | OS sandbox settings: `enabled`, `filesystem`, `env`, `network` |
+| `projects` | `{}` | Per-directory `sandbox.filesystem` and `sandbox.env` overrides |
+| `auditLog.enabled` | `true` | Enable audit logging, `unattended_suggest` tool, and `suggest-allow-rules` skill |
+| `dataDir` | `~/.local/state/opencode-unattended` | Directory for audit logs, policy snapshots, and sandbox wrapper scripts |
+
+Unknown option keys are rejected at startup so typos never fail open.
+
+## Documentation
+
+- [Configuration](docs/configuration.md): full option reference, providers, decision models, prompt caching, path variables, and permission rule ordering.
+- [Sandbox](docs/sandbox.md): default filesystem policy, precedence rules, environment scrubbing, network modes, file-tool guard, Linux vs macOS details, and troubleshooting.
+- [CLI and audit log](docs/cli-and-audit.md): complete reference for `stats`, `suggest`, `policy`, the `suggest-allow-rules` skill, audit log schema, and sanitization.
+- [Model benchmarks](eval/README.md): evaluation results across 20 models and how to run the eval suite yourself.

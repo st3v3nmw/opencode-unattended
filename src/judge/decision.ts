@@ -1,4 +1,4 @@
-import { apiKeyFrom, hostOf, post, sleep } from "./http.ts"
+import { API_KEY_ENV, apiKeyFrom, hostOf, post, sleep } from "./http.ts"
 import type { Judge, Judgement, Usage } from "./judge.ts"
 import { ATTEMPT_TIMEOUT_MS } from "./limits.ts"
 import { INSTRUCTIONS, requestState } from "./prompt.ts"
@@ -19,6 +19,7 @@ export interface DecisionOptions {
   env: Record<string, string | undefined>
   /** Fails a review at once when there is no key, instead of sending a request that will be refused. */
   requireKey: boolean
+  warn?: (message: string) => void
 }
 
 export const endpoint = (baseURL: string) => `${baseURL.trim().replace(/\/+$/, "").replace(/\/decisions$/, "")}/decisions`
@@ -42,12 +43,19 @@ export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "ba
     sleep,
     now: Date.now,
     env: process.env,
+    warn: (message) => console.warn(message),
     ...partial,
   }
 
   return {
     id: options.model,
     provider: hostOf(options.baseURL),
+    check() {
+      if (options.requireKey && !options.env[API_KEY_ENV]?.trim()) {
+        return `${API_KEY_ENV} is not set, and ${hostOf(options.baseURL) ?? "the judge"} needs an API key; reviews will fail until it is set`
+      }
+      return undefined
+    },
     async decide(request, context, signal): Promise<Judgement> {
       const apiKey = apiKeyFrom(options.env, options.requireKey, options.baseURL)
       const body = (await post({
@@ -64,6 +72,7 @@ export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "ba
         fetch: options.fetch,
         sleep: options.sleep,
         now: options.now,
+        warn: options.warn,
       })) as { answers?: { allow?: { noul?: unknown } }; usage?: Parameters<typeof usageOf>[0] }
       const score = body.answers?.allow?.noul
       if (typeof score !== "number" || !(score >= 0 && score <= 1)) throw new Error("judge returned no probability for allow")

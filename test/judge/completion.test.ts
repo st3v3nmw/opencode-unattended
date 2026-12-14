@@ -22,7 +22,7 @@ const judgeWith = (
   fetchImpl: typeof fetch,
   env: Env = FULL_ENV,
   extra: Partial<Parameters<typeof createCompletionJudge>[0]> = {},
-) => createCompletionJudge({ model: "m", baseURL: "https://x.example/v1", env, fetch: fetchImpl, ...extra })
+) => createCompletionJudge({ model: "m", baseURL: "https://x.example/v1", env, fetch: fetchImpl, warn: () => {}, ...extra })
 
 const none = { recent: [], messages: [] }
 
@@ -225,6 +225,19 @@ describe("judge options from config", () => {
     expect(Object.keys(judgeConfig(FULL))).toEqual(["model", "baseURL"])
   })
 
+  test("retryFor parses a duration and rejects invalid values", () => {
+    expect(judgeConfig({ ...FULL, retryFor: "5m" })).toEqual({ ...FULL, retryForMs: 300_000 })
+    expect(judgeConfig({ ...FULL, retryFor: "0s" })).toEqual({ ...FULL, retryForMs: 0 })
+    for (const value of ["soon", 300, "", null]) {
+      expect(() => judgeConfig({ ...FULL, retryFor: value })).toThrow('judge.retryFor must be a duration like "5m", "30s" or "0s"')
+    }
+  })
+
+  test("rejects misspelled judge and promptCache options", () => {
+    expect(() => judgeConfig({ ...FULL, modle: "x" })).toThrow("judge.modle is not an option")
+    expect(() => judgeConfig({ ...FULL, promptCache: { TTL: "1h" } })).toThrow("judge.promptCache.TTL is not an option")
+  })
+
   test("promptCache is an object: enabled by being present, with a 1h ttl unless told otherwise", () => {
     expect(judgeConfig({ ...FULL, promptCache: {} })).toEqual({ ...FULL, promptCache: { enabled: true, ttl: "1h" } })
     expect(judgeConfig({ ...FULL, promptCache: { ttl: "30m" } })).toEqual({ ...FULL, promptCache: { enabled: true, ttl: "30m" } })
@@ -406,6 +419,14 @@ describe("retries", () => {
     const call = judge.decide({ action: "shell", resources: ["ls"] }, none, controller.signal)
     setTimeout(() => controller.abort(new Error("aborted")), 20)
     await expect(call).rejects.toThrow("aborted")
+  })
+
+  test("warns once on the first retry of an outage", async () => {
+    const warnings: string[] = []
+    const { result } = run([limited(undefined, 503), limited(undefined, 503), allow()], { warn: (m) => warnings.push(m) })
+    expect((await result).verdict).toBe("allow")
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain("judge HTTP 503; retrying")
   })
 
   test("aborting during a request is not retried", async () => {

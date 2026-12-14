@@ -5,9 +5,9 @@ import { join } from "node:path"
 export type Effect = "allow" | "ask" | "deny"
 
 /** Why the plugin decided instead of your config or the judge. Every one turns the request back to the agent. `ask_limit` and the prompts come from older versions. */
-export type Reason = "unconfigured" | "error" | "unavailable" | "too_long" | "unparsed" | "ask_limit" | "deny_limit"
+export type Reason = "unconfigured" | "error" | "unavailable" | "too_long" | "unparsed" | "ask_limit" | "deny_limit" | "cached"
 
-export const REASONS: readonly Reason[] = ["unconfigured", "error", "unavailable", "too_long", "unparsed", "ask_limit", "deny_limit"]
+export const REASONS: readonly Reason[] = ["unconfigured", "error", "unavailable", "too_long", "unparsed", "ask_limit", "deny_limit", "cached"]
 
 /** One request the plugin saw. `by` says who set `effect`: your config, the judge, this plugin (with a `reason`), or the sandbox. */
 export interface AuditEntry {

@@ -152,8 +152,10 @@ describe("parseOptions overrides", () => {
     expect(parseOptions({ judge: JUDGE, dataDir: "${state}/mine" }).dataDir).toMatch(/\/mine$/)
   })
 
-  test("unknown options are ignored, so options from earlier versions do not break a config", () => {
+  test("unknown options from earlier versions are ignored, while misspelled keys are refused", () => {
     expect(parseOptions({ judge: JUDGE, context: { maxUserMessages: 2 } })).toEqual(parseOptions({ judge: JUDGE }))
+    expect(() => parseOptions({ judge: JUDGE, sandbx: { enabled: true } })).toThrow("options.sandbx is not an option")
+    expect(() => parseOptions({ judge: JUDGE, auditLog: { enable: false } })).toThrow("auditLog.enable is not an option")
   })
 })
 

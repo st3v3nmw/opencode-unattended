@@ -167,6 +167,10 @@ describe("the policy it starts with", () => {
     expect(snapshot!.entries).toContainEqual({ path: join(home, ".aws"), level: "deny", from: "config" })
     expect(snapshot!.entries).toContainEqual({ path: join(home, ".local/share/opencode"), level: "deny", from: "default" })
     expect(snapshot!.entries).toContainEqual({ path: dir, level: "read-only", from: "default" })
+    const rootIndex = snapshot!.entries.findIndex((e) => e.path === "/")
+    const awsIndex = snapshot!.entries.findIndex((e) => e.path === join(home, ".aws"))
+    expect(rootIndex).toBe(0)
+    expect(awsIndex).toBeGreaterThan(rootIndex)
   })
 
   test("takes the entry of the project it is in, and no other", async () => {

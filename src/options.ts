@@ -40,9 +40,9 @@ function flag(value: unknown, name: string): boolean {
   return value ?? false
 }
 
-/** Refuses keys the plugin does not know, because in a policy a misspelled one that is ignored protects nothing. */
-function only(value: Raw, name: string, known: readonly string[], hints: Readonly<Record<string, string>> = {}) {
-  const unknown = Object.keys(value).find((key) => !known.includes(key))
+/** Refuses keys the plugin does not know, because in a policy a misspelled one that is ignored protects nothing. `legacy` keys are accepted without advertising them. */
+function only(value: Raw, name: string, known: readonly string[], hints: Readonly<Record<string, string>> = {}, legacy: readonly string[] = []) {
+  const unknown = Object.keys(value).find((key) => !known.includes(key) && !legacy.includes(key))
   if (unknown !== undefined) throw new Error(`${name}.${unknown} is not an option${hints[unknown] ? ` (${hints[unknown]})` : ""}. The options are ${known.join(", ")}`)
 }
 
@@ -113,6 +113,7 @@ function parseProjects(raw: unknown): Settings["projects"] {
 
 /** `directory` is where a relative `dataDir` is taken from: the project OpenCode was started in. */
 export function parseOptions(raw: Raw, directory = process.cwd()): Settings {
+  only(raw, "options", ["judge", "dataDir", "auditLog", "sandbox", "projects"], {}, ["escalateAfter", "auditDir", "context"])
   if (raw.judge !== undefined && !isRecord(raw.judge)) {
     throw new Error(`judge must be an object with provider and model, not ${typeof raw.judge}`)
   }
@@ -127,6 +128,7 @@ export function parseOptions(raw: Raw, directory = process.cwd()): Settings {
   if (raw.auditLog !== undefined && !isRecord(raw.auditLog)) {
     throw new Error('auditLog must be an object such as { "enabled": false }')
   }
+  if (raw.auditLog !== undefined) only(raw.auditLog, "auditLog", ["enabled"])
   const { enabled } = raw.auditLog ?? {}
   if (enabled !== undefined && typeof enabled !== "boolean") throw new Error("auditLog.enabled must be true or false")
 

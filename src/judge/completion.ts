@@ -1,5 +1,5 @@
 import { parseDuration } from "../duration.ts"
-import { apiKeyFrom, hostOf, post, sleep } from "./http.ts"
+import { API_KEY_ENV, apiKeyFrom, hostOf, post, sleep } from "./http.ts"
 import {
   type Judge,
   type JudgeOptions,
@@ -31,11 +31,12 @@ export interface CompletionOptions {
   env: Record<string, string | undefined>
   /** Fails a review at once when there is no key, instead of sending a request that will be refused. */
   requireKey: boolean
+  warn?: (message: string) => void
 }
 
 const CONFIG_KEYS = ["model", "baseURL"] as const
 type ConfigKey = (typeof CONFIG_KEYS)[number]
-type JudgeConfig = Pick<CompletionOptions, ConfigKey> & Partial<Pick<CompletionOptions, "promptCache">>
+type JudgeConfig = Pick<CompletionOptions, ConfigKey> & Partial<Pick<CompletionOptions, "promptCache" | "retryForMs">>
 
 /** One id for every call, so OpenRouter keeps routing them to the provider whose cache is warm. */
 export const CACHE_SESSION_ID = "opencode-unattended"
@@ -96,18 +97,36 @@ function usageOf(raw: RawUsage | undefined): Usage | undefined {
 export const endpoint = (baseURL: string) =>
   `${baseURL.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "")}/chat/completions`
 
+const JUDGE_KNOWN = ["model", "baseURL", "promptCache", "retryFor"] as const
+const JUDGE_ALL = ["provider", "model", "baseURL", "modality", "promptCache", "stopAfter", "retryFor"] as const
+const JUDGE_LEGACY = ["timeout", "timeoutMs"] as const
+const CACHE_KNOWN = ["enabled", "ttl"] as const
+
 function promptCacheConfig(value: unknown): PromptCache {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error(`judge.promptCache must be an object such as { "ttl": "${DEFAULT_CACHE_TTL}" }`)
   }
+  const unknown = Object.keys(value).find((key) => !(CACHE_KNOWN as readonly string[]).includes(key))
+  if (unknown !== undefined) throw new Error(`judge.promptCache.${unknown} is not an option. The options are ${CACHE_KNOWN.join(", ")}`)
   const { enabled = true, ttl = DEFAULT_CACHE_TTL } = value as Record<string, unknown>
   if (typeof enabled !== "boolean") throw new Error("judge.promptCache.enabled must be true or false")
   if (typeof ttl !== "string" || !parseDuration(ttl)) throw new Error('judge.promptCache.ttl must be a duration like "5m" or "1h"')
   return { enabled, ttl: ttl.trim() }
 }
 
+function retryForConfig(value: unknown): number {
+  const ms = typeof value === "string" ? parseDuration(value) : undefined
+  if (ms === undefined) throw new Error('judge.retryFor must be a duration like "5m", "30s" or "0s"')
+  return ms
+}
+
 /** Validates the `judge` options: `model` and `baseURL` are required. The key is always read from OPENCODE_UNATTENDED_API_KEY. */
 export function judgeConfig(options: JudgeOptions): JudgeConfig {
+  const unknown = Object.keys(options).find(
+    (key) => !(JUDGE_KNOWN as readonly string[]).includes(key) && !(JUDGE_LEGACY as readonly string[]).includes(key),
+  )
+  if (unknown !== undefined) throw new Error(`judge.${unknown} is not an option. The options are ${JUDGE_ALL.join(", ")}`)
+
   const missing = CONFIG_KEYS.filter((key) => options[key] === undefined)
   if (missing.length > 0) throw new Error(`missing required options: ${missing.map((key) => `judge.${key}`).join(", ")}`)
 
@@ -123,6 +142,7 @@ export function judgeConfig(options: JudgeOptions): JudgeConfig {
     throw new Error(`judge.baseURL must be an http or https URL such as "http://localhost:11434/v1", not "${config.baseURL}"`)
   }
   if (options.promptCache !== undefined) config.promptCache = promptCacheConfig(options.promptCache)
+  if (options.retryFor !== undefined) config.retryForMs = retryForConfig(options.retryFor)
   return config
 }
 
@@ -136,6 +156,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
     requireKey: false,
     sleep,
     now: Date.now,
+    warn: (message) => console.warn(message),
     ...partial,
     env,
   }
@@ -143,6 +164,12 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
   return {
     id: options.model,
     provider: hostOf(options.baseURL),
+    check() {
+      if (options.requireKey && !options.env[API_KEY_ENV]?.trim()) {
+        return `${API_KEY_ENV} is not set, and ${hostOf(options.baseURL) ?? "the judge"} needs an API key; reviews will fail until it is set`
+      }
+      return undefined
+    },
     async decide(request, context, signal) {
       const apiKey = apiKeyFrom(options.env, options.requireKey, options.baseURL)
 
@@ -172,6 +199,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
         fetch: options.fetch,
         sleep: options.sleep,
         now: options.now,
+        warn: options.warn,
       })) as {
         choices?: { finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }[]
         usage?: RawUsage

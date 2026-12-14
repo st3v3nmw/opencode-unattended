@@ -180,18 +180,18 @@ describe("formatSuggestions", () => {
   const scope = { reviewed: { shell: 12 }, sessions: { shell: 4 } }
   const cells = (text: string) => text.split("\n").map((line) => line.trim().split(/\s{2,}/))
 
-  test("lists each candidate as a row: its share of the judge's requests and of sessions, and an example", () => {
+  test("lists each candidate as a row: its share and count of the judge's requests and of sessions, and an example", () => {
     const text = formatSuggestions(suggest(allowed("make lint"), ["make lint"], []), scope)
     expect(cells(text)).toEqual([
       ["PATTERN", "% OF JUDGED", "% OF SESSIONS", "EXAMPLE"],
-      ["make lint *", "25.0%", "50.0%", "make lint"],
+      ["make lint *", "25.0% (3)", "50.0% (2)", "make lint"],
     ])
   })
 
   test("a share with nothing to divide by is a dash, and one never passes 100%", () => {
     const candidates = suggest(allowed("make lint"), [], [])
     expect(cells(formatSuggestions(candidates, { reviewed: {}, sessions: {} }))[1]).toEqual(["make lint *", "-", "-", "make lint"])
-    expect(cells(formatSuggestions(candidates, { reviewed: { shell: 2 }, sessions: { shell: 1 } }))[1]).toEqual(["make lint *", "100.0%", "100.0%", "make lint"])
+    expect(cells(formatSuggestions(candidates, { reviewed: { shell: 2 }, sessions: { shell: 1 } }))[1]).toEqual(["make lint *", "100.0% (3)", "100.0% (2)", "make lint"])
   })
 
   test("prints a note under its row", () => {
@@ -208,9 +208,15 @@ describe("formatSuggestions", () => {
     expect(text.endsWith("\n\nSkipped 1 name not found on PATH and not a shell builtin: g.")).toBe(true)
   })
 
-  test("says so when nothing qualifies", () => {
+  test("says so when nothing qualifies, honoring custom minUses and distinguishing an empty window", () => {
     expect(formatSuggestions([], scope)).toBe(
       "No pattern qualifies: none was allowed by the judge at least 3 times without an ask, a deny, or a risky variant.",
+    )
+    expect(formatSuggestions([], { ...scope, minUses: 10 })).toBe(
+      "No pattern qualifies: none was allowed by the judge at least 10 times without an ask, a deny, or a risky variant.",
+    )
+    expect(formatSuggestions([], { reviewed: { shell: 0, webfetch: 0 }, sessions: { shell: 0, webfetch: 0 } })).toBe(
+      "No judged requests found in the selected window.",
     )
   })
 })

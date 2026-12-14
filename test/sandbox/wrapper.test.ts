@@ -114,6 +114,11 @@ describe("withHolders", () => {
     expect(held).not.toContain("/p/.git/hooks read-write")
   })
 
+  test("does not duplicate a holder that is already in the listed entries", () => {
+    const withGit = [entry("/p/.git", "read-write"), entry("/p/.git/hooks", "read-only")]
+    expect(paths(withHolders(withGit, policy))).toEqual(["/p/.git read-write", "/p/.git/hooks read-only"])
+  })
+
   test("the script binds a holder before the mounts inside it, and is valid shell", () => {
     const script = bwrapScript("/bin/sh", withHolders(listed, policy))
     const lines = script.split("\n")
@@ -134,7 +139,7 @@ describe("bwrapScript", () => {
   test("masks a denied directory, replaces a denied file, mounts the rest as each says, then runs the shell with its arguments", () => {
     expect(script).toContain(`set -- -- '/bin/zsh' "$@"`)
     expect(script).toContain(`if [ -d '/a' ]; then set -- --tmpfs '/a' "$@"; elif [ -e '/a' ]; then set -- --ro-bind /dev/null '/a' "$@"; fi`)
-    expect(script).toContain(`if [ -L '/a' ]; then t=$(readlink -f '/a'); if [ -d "$t" ]; then set -- --tmpfs "$t" "$@"; elif [ -e "$t" ]; then set -- --ro-bind /dev/null "$t" "$@"; fi; else if [ -d '/a' ]`)
+    expect(script).toContain(`if [ -L '/a' ]; then t=$(readlink -f '/a' 2>/dev/null); if [ -d "$t" ]; then set -- --tmpfs "$t" "$@"; elif [ -e "$t" ]; then set -- --ro-bind /dev/null "$t" "$@"; fi; else if [ -d '/a' ]`)
     expect(script).toContain(`if [ -e '/a/b' ]; then set -- --ro-bind '/a/b' '/a/b' "$@"; fi`)
     expect(script).toContain(`if [ -e '/a/b/c' ]; then set -- --bind '/a/b/c' '/a/b/c' "$@"; fi`)
     expect(script).toContain(`'/it'\\''s'`)
@@ -184,11 +189,35 @@ describe("bwrapScript", () => {
     expect(bwrapScript("/bin/sh", root, [], "allow")).not.toContain("--unshare-net")
   })
 
-  test("in an empty root the standard streams are links into /proc, since bwrap cannot bind a path that resolves to a pipe", () => {
-    const empty = bwrapScript("/bin/sh", [entry("/", "deny")])
-    for (const [fd, name] of [["0", "stdin"], ["1", "stdout"], ["2", "stderr"]]) expect(empty).toContain(`--symlink /proc/self/fd/${fd} /dev/${name}`)
-    expect(empty).toContain("--symlink /proc/self/fd /dev/fd")
-    expect(bwrapScript("/bin/sh", [entry("/", "read-only")])).not.toContain("--symlink")
+  test("in an empty root, --dev /dev provides standard devices and streams, skips redundant default /dev binds, and still honors explicit /dev overrides", () => {
+    const empty = bwrapScript("/bin/sh", [
+      entry("/", "deny"),
+      { path: "/dev/null", level: "read-write", from: "default" },
+      { path: "/dev/urandom", level: "read-only", from: "default" },
+      { path: "/dev/pts", level: "read-write", from: "default" },
+      entry("/dev/tty", "deny"),
+      entry("/dev/kvm", "read-write"),
+    ])
+    expect(empty).toContain(`set -- --dev /dev "$@"`)
+    expect(empty).not.toContain(`--dev-bind '/dev/pts'`)
+    expect(empty).not.toContain(`--ro-bind '/dev/urandom'`)
+    expect(empty).toContain(`--ro-bind /dev/null '/dev/tty'`)
+    expect(empty).toContain(`--dev-bind '/dev/kvm' '/dev/kvm'`)
+    const roRoot = bwrapScript("/bin/sh", [entry("/", "read-only"), entry("/dev/urandom", "read-only")])
+    expect(roRoot).not.toContain("--dev /dev")
+    expect(roRoot).toContain(`if [ -c '/dev/urandom' ]; then set -- --dev-bind '/dev/urandom' '/dev/urandom'`)
+  })
+
+  test("a read-only or read-write path inside an already-mounted parent follows symlinks with readlink -f, while one in an unmounted parent mounts directly", () => {
+    const base = bwrapScript("/bin/sh", [
+      entry("/", "deny"),
+      entry("/home/u/.gitconfig", "read-only"),
+      entry("/work", "read-write"),
+      entry("/work/opencode.json", "read-only"),
+    ])
+    expect(base).toContain(`if [ -e '/home/u/.gitconfig' ]; then set -- --ro-bind '/home/u/.gitconfig' '/home/u/.gitconfig' "$@"; fi`)
+    expect(base).not.toContain(`readlink -f '/home/u/.gitconfig'`)
+    expect(base).toContain(`if [ -L '/work/opencode.json' ]; then t=$(readlink -f '/work/opencode.json' 2>/dev/null)`)
   })
 })
 
@@ -222,16 +251,31 @@ describe("createSandbox on Linux, where a pattern is listed for each command", (
     expect(readFileSync(box.wrapper("/bin/sh"), "utf8")).toContain(join(project, "later", ".env"))
   })
 
-  test("a match that a more specific entry opens is not masked, nor bound onto itself, so it and its directory can be renamed", () => {
+  test("a match that a more specific entry opens is not masked, nor bound onto itself, even when / is denied", () => {
     mkdirSync(join(project, "open"), { recursive: true })
     writeFileSync(join(project, "open", ".env.example"), "x")
     writeFileSync(join(project, "open", ".env.local"), "y")
-    const entries = [entry(dir, "read-write"), pattern(`${project}/**/.env.*`, "deny"), pattern(`${project}/**/.env.example`, "read-write")]
+    const entries = [entry("/", "deny"), entry(dir, "read-write"), pattern(`${project}/**/.env.*`, "deny"), pattern(`${project}/**/.env.example`, "read-write")]
     const box = createSandbox({ entries, dir: join(dir, "sandbox"), platform: "linux" })
     const text = readFileSync(box.wrapper("/bin/sh"), "utf8")
     expect(text).toContain(join(project, "open", ".env.local"))
     expect(text).not.toContain(join(project, "open", ".env.example"))
     expect(text).toContain(`--bind '${join(project, "open")}' '${join(project, "open")}'`)
+  })
+
+  test("expanded glob matches are ordered by path depth so a shallower directory mount never hides a deeper mask", () => {
+    mkdirSync(join(project, "deep", "nested"), { recursive: true })
+    writeFileSync(join(project, "deep", "nested", ".env.local"), "y")
+    const entries = [
+      entry("/", "deny"),
+      entry(project, "read-write"),
+      pattern(`${project}/**/.env.*`, "deny"),
+      entry(join(project, "deep"), "read-only"),
+    ]
+    const box = createSandbox({ entries, dir: join(dir, "sandbox"), platform: "linux" })
+    const lines = readFileSync(box.wrapper("/bin/sh"), "utf8").split("\n")
+    const at = (text: string) => lines.findIndex((line) => line.includes(text))
+    expect(at(join(project, "deep", "nested", ".env.local"))).toBeLessThan(at(`'${join(project, "deep")}'`))
   })
 
   test('network "loopback" stops it from starting, since bubblewrap shares the network whole or not at all, and says what to set instead', () => {

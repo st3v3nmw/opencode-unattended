@@ -6,6 +6,7 @@ import { readEntries } from "../../src/audit/audit.ts"
 import plugin from "../../src/index.ts"
 import { registerJudge } from "../../src/judge/judge.ts"
 import { GUARDED } from "../../src/sandbox/guard.ts"
+import { readSnapshots, writeSnapshot } from "../../src/sandbox/snapshot.ts"
 import { createSandbox } from "../../src/sandbox/wrapper.ts"
 
 registerJudge("always-allow", () => ({ id: "always-allow", decide: async () => ({ verdict: "allow", reason: "" }) }))
@@ -15,11 +16,10 @@ const works = (process.platform === "darwin" || process.platform === "linux") &&
 
 type Tool = { execute: (input: unknown, context?: unknown) => Promise<unknown> }
 
-async function load(sandbox: unknown, given: Record<string, Tool> = {}) {
+async function load(sandbox: unknown, given: Record<string, Tool> = {}, data = join(dir, String(Math.random()).slice(2))) {
   const tools: Record<string, Tool> = { ...Object.fromEntries(GUARDED.map((id) => [id, { execute: async () => {} }])), ...given }
   let evaluate!: (event: unknown) => Promise<void>
   const shellHooks: ((event: { shell: string }) => void)[] = []
-  const data = join(dir, String(Math.random()).slice(2))
   const ctx = {
     options: { judge: { provider: "always-allow" }, dataDir: data, sandbox },
     location: { directory: dir, project: { id: "p" } },
@@ -41,12 +41,15 @@ async function load(sandbox: unknown, given: Record<string, Tool> = {}) {
 }
 
 describe("the sandbox option", () => {
-  test("off, the plugin leaves shell commands and the audit log as they were", async () => {
-    const { run, shellHooks, data } = await load(undefined)
+  test("off, the plugin leaves shell commands and the audit log as they were, and clears any stale snapshot for the project", async () => {
+    const data = join(dir, String(Math.random()).slice(2))
+    writeSnapshot(data, { project: dir, time: 1, active: true, entries: [] })
+    const { run, shellHooks } = await load(undefined, {}, data)
     await run("shell", "allow")
     expect(shellHooks).toEqual([])
     expect(readEntries(data)).toMatchObject([{ action: "shell", by: "config" }])
     expect(readEntries(data)[0]).not.toHaveProperty("sandboxed")
+    expect(readSnapshots(data)).toEqual([])
   })
 
   test.skipIf(!works)("on, a file tool call that reaches a protected path is refused and logged as the sandbox's, in its session", async () => {

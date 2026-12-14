@@ -6,11 +6,11 @@ export const SUGGEST_SKILL = {
   id: "suggest-allow-rules",
   name: "suggest-allow-rules",
   description:
-    "Use when the user wants fewer judge calls or asks which shell commands, webfetch URLs or searches could become allow rules in their opencode permissions, based on the audit log and recent history.",
+    "Use when the user wants fewer judge calls or asks which shell commands or webfetch URLs could become allow rules in their opencode permissions, based on the audit log and recent history.",
   path: dirname(fileURLToPath(import.meta.url)),
   content: `# Suggest allow rules
 
-The opencode-unattended judge decides every shell command, webfetch and websearch your permission rules do not already handle. Each call costs time and money. Commands the judge keeps allowing are candidates for a plain allow rule in the user's opencode config.
+The opencode-unattended judge decides every shell command and webfetch request your permission rules do not already handle. Each call costs time and money. Patterns the judge keeps allowing are candidates for a plain allow rule in the user's opencode config.
 
 The tool reports what the judge allowed. It cannot tell what a command does, so it does not say a rule is safe. That review is your job, and it is the point of this skill.
 
@@ -23,7 +23,8 @@ The tool reports what the judge allowed. It cannot tell what a command does, so 
    - Whether it writes files, moves or deletes them, reaches the network, or touches paths outside the project. Evidence from a single session is thin; say so.
 4. Report each candidate as accept, narrow or reject, with one line of reasoning:
    - Accept: the rule is safe as written.
-   - Narrow: write a tighter rule that keeps the evidence and drops the risk, such as \`git -C snapd log *\` in place of \`git -C snapd *\`. A narrower rule must still match what the judge saw.   - Merge: several candidates may collapse into one rule you have checked, such as \`git grep *\` for \`git grep -c *\` and \`git grep -il *\`, but only once you have confirmed the whole command is read-only.
+   - Narrow: write a tighter rule that keeps the evidence and drops the risk, such as \`git -C snapd log *\` in place of \`git -C snapd *\`. A narrower rule must still match what the judge saw.
+   - Merge: several candidates may collapse into one rule you have checked, such as \`git grep *\` for \`git grep -c *\` and \`git grep -il *\`, but only once you have confirmed the whole command is read-only.
    - Reject: say why, so the user can disagree.
 5. Show the accepted and narrowed rules ready to paste, for example:
    { "action": "shell", "resource": "git status *", "effect": "allow" }

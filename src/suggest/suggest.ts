@@ -220,11 +220,12 @@ export interface Scope {
   reviewed: Readonly<Record<string, number>>
   sessions: Readonly<Record<string, number>>
   skipped?: readonly string[]
+  minUses?: number
 }
 
 const times = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
 
-const share = (part: number, whole: number) => (whole > 0 ? `${((Math.min(part, whole) / whole) * 100).toFixed(1)}%` : "-")
+const share = (part: number, whole: number) => (whole > 0 ? `${((Math.min(part, whole) / whole) * 100).toFixed(1)}% (${part})` : "-")
 
 const HEADERS = ["PATTERN", "% OF JUDGED", "% OF SESSIONS", "EXAMPLE"]
 
@@ -246,9 +247,15 @@ function table(candidates: readonly Candidate[], { reviewed, sessions }: Scope):
 
 export function formatSuggestions(candidates: readonly Candidate[], scope: Scope): string {
   const skipped = scope.skipped ?? []
+  const minUses = scope.minUses ?? MIN_USES
   const footer = skipped.length ? [`Skipped ${times(skipped.length, "name")} not found on PATH and not a shell builtin: ${skipped.join(", ")}.`] : []
   if (candidates.length === 0) {
-    return [`No pattern qualifies: none was allowed by the judge at least ${MIN_USES} times without an ask, a deny, or a risky variant.`, ...footer].join("\n")
+    const totals = Object.values(scope.reviewed)
+    const empty =
+      totals.length > 0 && totals.every((n) => n === 0)
+        ? "No judged requests found in the selected window."
+        : `No pattern qualifies: none was allowed by the judge at least ${times(minUses, "time")} without an ask, a deny, or a risky variant.`
+    return [empty, ...footer].join("\n")
   }
   const groups = new Map<string, Candidate[]>()
   for (const c of candidates) groups.set(c.action, [...(groups.get(c.action) ?? []), c])

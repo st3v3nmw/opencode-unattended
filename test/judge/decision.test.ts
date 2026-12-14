@@ -63,6 +63,7 @@ describe("decision judge", () => {
       now: () => clock,
       sleep: async (ms) => void (sleeps.push(ms), (clock += ms)),
       env: {},
+      warn: () => {},
     })
     await expect(judge.decide(request, none)).rejects.toBeInstanceOf(JudgeUnavailable)
     expect(sleeps.slice(0, 4)).toEqual([15_000, 30_000, 60_000, 120_000])

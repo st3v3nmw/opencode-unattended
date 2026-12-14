@@ -188,11 +188,11 @@ describe("formatSuggestions with several actions", () => {
     expect(cells(formatSuggestions(suggestAll(entries, [], []), scope))).toEqual([
       ["[shell]"],
       ["PATTERN", "% OF JUDGED", "% OF SESSIONS", "EXAMPLE"],
-      ["make lint *", "25.0%", "50.0%", "make lint"],
+      ["make lint *", "25.0% (3)", "50.0% (2)", "make lint"],
       [""],
       ["[webfetch]"],
       ["PATTERN", "% OF JUDGED", "% OF SESSIONS", "EXAMPLE"],
-      ["https://docs.example.com/*", "100.0%", "100.0%", "https://docs.example.com/a"],
+      ["https://docs.example.com/*", "100.0% (3)", "100.0% (2)", "https://docs.example.com/a"],
     ])
   })
 })

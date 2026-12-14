@@ -18,8 +18,15 @@ if (wantsHelp(args)) {
 try {
   const parsed = parseArgs(args, { values: ["--project", "--data-dir"] })
   const project = parsed.value("--project")
-  const snapshots = readSnapshots(parsed.value("--data-dir") ?? DEFAULT_DATA_DIR).filter((s) => !project || s.project.includes(project))
-  console.log(snapshots.length ? formatPolicy(snapshots) : 'no policy found: it is written when the plugin starts with "sandbox": { "enabled": true }')
+  const all = readSnapshots(parsed.value("--data-dir") ?? DEFAULT_DATA_DIR)
+  const snapshots = project ? all.filter((s) => s.project.includes(project)) : all
+  if (all.length === 0) {
+    console.log('no policy found: it is written when the plugin starts with "sandbox": { "enabled": true }')
+  } else if (snapshots.length === 0) {
+    console.log(`no policy matches project "${project}" (${all.length} ${all.length === 1 ? "project" : "projects"} recorded)`)
+  } else {
+    console.log(formatPolicy(snapshots))
+  }
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error))
   process.exit(1)

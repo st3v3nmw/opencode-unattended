@@ -11,12 +11,12 @@ const DAY_MS = 86_400_000
 const USAGE = `usage: opencode-unattended suggest [--since 7d] [--config PATH]... [--data-dir PATH] [--db PATH] [--no-history] [--min-uses N] [--action NAME]... [--json]
 
   --since       window start: 30d, 4w, 12h, or a date like 2026-11-01 (default 7d)
-  --config      opencode config to read shell rules from, in order; repeat for several
+  --config      opencode config to read permission rules from, in order; repeat for several
                 (default: opencode.jsonc and opencode.json in $XDG_CONFIG_HOME/opencode or ~/.config/opencode, then in the current directory, whichever exist)
   --data-dir    data directory (default ${DEFAULT_DATA_DIR})
   --db          opencode database for recent session history (default ${DEFAULT_DB})
   --no-history  skip the database and use the audit log alone
-  --min-uses    times the judge must have allowed a command (default 3)
+  --min-uses    times the judge must have allowed a request (default 3)
   --action      only look at this action: ${ACTIONS.join(", ")}; repeat for several (default all)
   --json        print the candidates as JSON`
 
@@ -55,7 +55,7 @@ try {
   if (parsed.flag("--json")) {
     console.log(JSON.stringify({ days, judged, reviewed, runs: history.commands.length, skipped, ...("error" in history ? { warning: history.error } : {}), candidates }, null, 2))
   } else {
-    const out = [formatSuggestions(candidates, { reviewed, sessions: reviewedSessions(entries), skipped })]
+    const out = [formatSuggestions(candidates, { reviewed, sessions: reviewedSessions(entries), skipped, minUses })]
     if ("error" in history) out.push("", `warning: ${history.error}. Based on the audit log alone, so redirects in commands the judge never saw are not checked.`)
     console.log(out.join("\n"))
   }

@@ -35,7 +35,7 @@ describe("suggest tool", () => {
     expect(tool.name).toBe(SUGGEST_TOOL)
     const { content } = await tool.execute({ days: 7, rules: [] })
     expect(asked).toEqual([NOW - 7 * DAY])
-    expect(content).toMatch(/^PATTERN +% OF JUDGED +% OF SESSIONS +EXAMPLE\nmake lint \* +100\.0% +100\.0% +make lint/)
+    expect(content).toMatch(/^PATTERN +% OF JUDGED +% OF SESSIONS +EXAMPLE\nmake lint \* +100\.0% \(3\) +100\.0% \(2\) +make lint/)
   })
 
   test("the rules it is given decide what counts as already allowed", async () => {

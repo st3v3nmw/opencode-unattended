@@ -67,54 +67,71 @@ export function heldDirs(entries: readonly Entry[], matched: (entry: Entry) => r
   return [...dirs].sort()
 }
 
+const pathDepth = (path: string) => path.split("/").filter(Boolean).length
+
 /**
  * A mask follows its directory when the directory is renamed, so a read-only `.git/hooks` could be moved aside with `.git`
  * and replaced. Each writable directory above a protected path, with a writable parent, is bound onto itself, which makes it
  * a mount point that cannot be renamed. It comes just before the first entry inside it.
  */
 export function withHolders(listed: readonly Entry[], policy: readonly Entry[]): Entry[] {
+  const present = new Set(listed.map((entry) => entry.path))
   const first = new Map<string, number>()
   listed.forEach((entry, at) => {
     if (entry.level === "read-write") return
     for (let dir = dirname(entry.path); dir !== "/" && dir !== "."; dir = dirname(dir)) {
-      if (!first.has(dir) && levelOf(dir, policy) === "read-write" && levelOf(dirname(dir), policy) === "read-write") first.set(dir, at)
+      if (!first.has(dir) && !present.has(dir) && levelOf(dir, policy) === "read-write" && levelOf(dirname(dir), policy) === "read-write") first.set(dir, at)
     }
   })
-  const depth = (path: string) => path.split("/").filter(Boolean).length
   return listed.flatMap((entry, at) => [
     ...[...first]
       .filter(([, index]) => index === at)
       .map(([path]) => path)
-      .sort((a, b) => depth(a) - depth(b))
+      .sort((a, b) => pathDepth(a) - pathDepth(b))
       .map((path): Entry => ({ path, level: "read-write", from: "default" })),
     entry,
   ])
 }
 
+/** Devices that bubblewrap's `--dev /dev` already mounts with a private devpts, shm, and standard stream links. */
+const BWRAP_DEV = new Set(["/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm", "/dev/urandom", "/dev/random"])
+
 /**
  * Runs the shell in bubblewrap. Each option goes in front of the last, so entries are written deepest first. Paths that don't exist are skipped.
- * When `/` is denied the root starts empty and only what the entries open is bound into it.
- * A denied path that is a symbolic link is masked where it leads, since bubblewrap cannot mount over a link whose target is not yet in the new root.
+ * When `/` is denied the root starts empty with a private `--dev /dev` and only what the entries open is bound into it.
+ * A path that is a symbolic link inside an already-mounted parent is mounted where it leads, since bubblewrap cannot mount over a link whose target is not yet in the new root.
  * A command gets its own process IDs and a /proc of its own, so it cannot see or read the environment of OpenCode or anything else of yours.
  */
 export function bwrapScript(shell: string, entries: readonly Entry[], drop: readonly string[] = [], network: Network = "allow"): string {
   const empty = entries[0]?.path === "/" && entries[0].level === "deny"
   const used = empty ? entries.slice(1) : entries
-  const open = (at: number, path: string) => !empty || used.slice(0, at).some((other) => other.level !== "deny" && within(path, other.path))
+  const visible = (at: number, path: string): boolean => {
+    if (path === "/") return false
+    for (let i = at - 1; i >= 0; i--) {
+      const other = used[i]!
+      if (other.path !== path && within(path, other.path)) return other.level !== "deny"
+    }
+    return !empty || within(path, "/dev")
+  }
   const mounts = used
     .map((entry, at) => ({ entry, at }))
     .reverse()
-    .flatMap(({ entry: { path, level }, at }) => {
+    .flatMap(({ entry: { path, level, from }, at }) => {
       const p = POSIX_QUOTE(path)
       if (level === "deny") {
         const mask = (target: string) => `if [ -d ${target} ]; then set -- --tmpfs ${target} "$@"; elif [ -e ${target} ]; then set -- --ro-bind /dev/null ${target} "$@"; fi`
-        return open(at, path) ? [`if [ -L ${p} ]; then t=$(readlink -f ${p}); ${mask('"$t"')}; else ${mask(p)}; fi`] : []
+        return visible(at, path) ? [`if [ -L ${p} ]; then t=$(readlink -f ${p} 2>/dev/null); ${mask('"$t"')}; else ${mask(p)}; fi`] : []
       }
-      const bind = level === "read-only" ? "--ro-bind" : within(path, "/dev") ? "--dev-bind" : "--bind"
-      return [`if [ -e ${p} ]; then set -- ${bind} ${p} ${p} "$@"; fi`]
+      if (empty && from === "default" && BWRAP_DEV.has(path)) return []
+      const mount = (target: string) =>
+        level === "read-only" && within(path, "/dev")
+          ? `if [ -c ${target} ]; then set -- --dev-bind ${target} ${target} "$@"; elif [ -e ${target} ]; then set -- --ro-bind ${target} ${target} "$@"; fi`
+          : `if [ -e ${target} ]; then set -- ${level === "read-only" ? "--ro-bind" : within(path, "/dev") ? "--dev-bind" : "--bind"} ${target} ${target} "$@"; fi`
+      if (visible(at, path)) return [`if [ -L ${p} ]; then t=$(readlink -f ${p} 2>/dev/null); ${mount('"$t"')}; else ${mount(p)}; fi`]
+      return [mount(p)]
     })
-  const streams = empty ? [["fd", "fd"], ...["stdin", "stdout", "stderr"].map((name, fd) => [`fd/${fd}`, name])].map(([from, name]) => `set -- --symlink /proc/self/${from} /dev/${name} "$@"`) : []
-  return ["#!/bin/sh", `set -- -- ${POSIX_QUOTE(shell)} "$@"`, ...mounts, ...streams, `exec ${unset(drop)}bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent ${network === "deny" ? "--unshare-net " : ""}--unshare-pid --proc /proc "$@"`, ""].join("\n")
+  const dev = empty ? [`set -- --dev /dev "$@"`] : []
+  return ["#!/bin/sh", `set -- -- ${POSIX_QUOTE(shell)} "$@"`, ...mounts, ...dev, `exec ${unset(drop)}bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent ${network === "deny" ? "--unshare-net " : ""}--unshare-pid --proc /proc "$@"`, ""].join("\n")
 }
 
 export interface SandboxOptions {
@@ -202,13 +219,23 @@ export function createSandbox({ entries, dir, platform = process.platform, drop 
     return known.paths
   }
 
-  /** A match that a more specific entry opens is left out, and so is an opening with nothing protected around it, since a mount there would keep the file from being renamed or removed. */
+  /** A match that a more specific entry opens is left out, and so is an opening whose nearest covering entry is already writable, since a mount there would keep the file from being renamed or removed. */
   const listed = (): Entry[] => {
-    const all = entries.flatMap((entry) => {
+    const byPath = new Map<string, Entry>()
+    for (const entry of entries) {
       const { glob, ...plain } = entry
-      return glob ? list(entry).filter((path) => levelOf(path, entries) === entry.level).map((path) => ({ ...plain, path })) : [entry]
+      const expanded = glob ? list(entry).filter((path) => levelOf(path, entries) === entry.level).map((path) => ({ ...plain, path })) : [entry]
+      for (const item of expanded) byPath.set(item.path, item)
+    }
+    const all = [...byPath.values()].sort((a, b) => pathDepth(a.path) - pathDepth(b.path) || a.path.localeCompare(b.path))
+    return all.filter((entry, at) => {
+      if (entry.level !== "read-write") return true
+      for (let i = at - 1; i >= 0; i--) {
+        const other = all[i]!
+        if (within(entry.path, other.path)) return other.level !== "read-write"
+      }
+      return false
     })
-    return all.filter((entry) => entry.level !== "read-write" || all.some((other) => other !== entry && other.level !== "read-write" && within(entry.path, other.path)))
   }
 
   /** On macOS the kernel matches patterns, so the list only picks directories to keep in place. */
