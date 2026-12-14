@@ -63,7 +63,7 @@ export async function startSandbox(
   /** Writes what is known about the sandbox, and warns of each gap once. A gap can appear later, when a tree grows past what can be listed. */
   const report = () => {
     const gaps = box.gaps()
-    writeSnapshot(dataDir, { project: where.project, time: Date.now(), active: !problem, ...(problem ? { problem } : {}), ...(gaps.length ? { gaps } : {}), ...(dropped.length ? { env: dropped } : {}), ...(options.network !== "allow" ? { network: options.network } : {}), entries: policy })
+    writeSnapshot(dataDir, { project: where.project, time: Date.now(), active: !problem, ...(problem ? { problem } : {}), ...(gaps.length ? { gaps } : {}), ...(dropped.length ? { env: dropped } : {}), ...(options.network !== "allow" ? { network: options.network } : {}), entries: policy.map(({ path, level, from }) => ({ path, level, from })) })
     const fresh = gaps.filter((gap) => !told.has(gap))
     for (const gap of fresh) {
       told.add(gap)

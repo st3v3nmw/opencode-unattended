@@ -45,7 +45,10 @@ interface Session {
   turnedBack: Map<string, Cached>
 }
 
-const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`)
+const sentence = (text: string) => {
+  const trimmed = text.replace(/[\s:;,]+$/, "")
+  return /([.!?]|…)$/.test(trimmed) ? trimmed : `${trimmed}.`
+}
 
 const refusalFor = (why: string): Refusal => ({
   why,

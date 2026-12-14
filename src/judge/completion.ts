@@ -1,5 +1,5 @@
 import { parseDuration } from "../duration.ts"
-import { API_KEY_ENV, apiKeyFrom, hostOf, post, sleep } from "./http.ts"
+import { apiKeyFrom, hostOf, missingKey, post, sleep } from "./http.ts"
 import {
   type Judge,
   type JudgeOptions,
@@ -164,12 +164,7 @@ export function createCompletionJudge(partial: Pick<CompletionOptions, ConfigKey
   return {
     id: options.model,
     provider: hostOf(options.baseURL),
-    check() {
-      if (options.requireKey && !options.env[API_KEY_ENV]?.trim()) {
-        return `${API_KEY_ENV} is not set, and ${hostOf(options.baseURL) ?? "the judge"} needs an API key; reviews will fail until it is set`
-      }
-      return undefined
-    },
+    check: () => missingKey(options.env, options.requireKey, options.baseURL),
     async decide(request, context, signal) {
       const apiKey = apiKeyFrom(options.env, options.requireKey, options.baseURL)
 

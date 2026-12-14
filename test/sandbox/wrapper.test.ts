@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { split } from "../../src/sandbox/paths.ts"
@@ -55,6 +55,12 @@ describe("seatbeltProfile", () => {
     expect(profile).not.toContain('literal "/other"')
     expect(profile).not.toContain('literal "/"')
     expect(profile.trimEnd().split("\n").at(-1)).toContain("file-read-metadata")
+  })
+
+  test("the directories around an opening are looked at whatever the case of the denied directory", () => {
+    const profile = seatbeltProfile([{ path: "/home/U", level: "deny", from: "config", insensitive: true }, { path: "/Home/u/go/pkg", level: "read-write", from: "config", insensitive: true }])
+    expect(profile).toContain('(allow file-read-metadata (literal "/Home/u/go"))')
+    expect(profile).toContain('(allow file-read-metadata (literal "/Home/u"))')
   })
 
   test("directories that hold a protected path cannot be moved or deleted, in one rule at the end", () => {
@@ -319,6 +325,20 @@ describe("createSandbox on macOS, where a pattern is listed to keep the director
     expect(profile).not.toContain(join(project, "apps"))
   })
 
+  test("on Linux a read-only symbolic link in a writable directory is a gap, since only where it leads is protected", () => {
+    const root = scratch()
+    mkdirSync(join(root, "work", "shared"), { recursive: true })
+    symlinkSync(join(root, "work", "shared"), join(root, "work", "hooks"))
+    writeFileSync(join(root, "work", "plain"), "x")
+    const box = createSandbox({
+      entries: [entry(join(root, "work"), "read-write"), entry(join(root, "work", "hooks"), "read-only"), entry(join(root, "work", "plain"), "read-only")],
+      dir: join(root, "sandbox"),
+      platform: "linux",
+    })
+    box.wrapper("/bin/sh")
+    expect(box.gaps()).toEqual([expect.stringContaining(`${join(root, "work", "hooks")} is a symbolic link`)])
+  })
+
   test("a listing that took long is remembered 20 times as long", () => {
     const dir = join(scratch(), "sandbox")
     let t = 0
@@ -484,6 +504,19 @@ describe.skipIf(!darwin)("on macOS, inside the sandbox", () => {
     expect(go(`stat ${base} ${base}/deep`).status).toBe(0)
     expect(go(`ls ${base}/deep`).status).not.toBe(0)
     expect(go(`cat ${base}/deep/other`).stdout).not.toContain("no")
+  })
+
+  test("a file with a denied name cannot be created in another case", () => {
+    const base = join(dir, "folded")
+    mkdirSync(base, { recursive: true })
+    const folded = createSandbox({
+      entries: [entry(base, "read-write"), { path: `${base}/**/.env`, level: "deny", from: "config", glob: { ...split(`${base}/**/.env`), insensitive: true } }],
+      dir: sandboxDir,
+    })
+    const go = (command: string) => spawnSync(folded.wrapper("/bin/zsh"), ["-c", command], { encoding: "utf8", timeout: 15_000 })
+    expect(go(`echo x > ${base}/.ENV`).status).not.toBe(0)
+    expect(existsSync(join(base, ".ENV"))).toBe(false)
+    expect(go(`echo x > ${base}/ok.txt`).status).toBe(0)
   })
 
   test("a command cannot rewrite the sandbox's own wrapper", () => {

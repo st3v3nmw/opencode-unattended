@@ -73,9 +73,12 @@ export const show = (glob: Glob) => join(glob.prefix, ...glob.rest)
 
 const SAFE = /[A-Za-z0-9_\-/ ,=@%:~#!&;<>'`]/
 
-/** An extended regex for Seatbelt, with every character that means anything put in a bracket. */
+/** An extended regex for Seatbelt, with every character that means anything put in a bracket. On an insensitive glob each letter matches in both cases, since Seatbelt has no flag for it. */
 export function seatbeltPattern(glob: Glob): string {
   const plain = (char: string) => {
+    const lower = char.toLowerCase()
+    const upper = char.toUpperCase()
+    if (glob.insensitive && lower !== upper && lower.length === 1 && upper.length === 1) return `[${lower}${upper}]`
     if (SAFE.test(char) || char.charCodeAt(0) > 127) return char
     if (char === "^") return "[\\^]"
     if (char === "]") return "[]]"

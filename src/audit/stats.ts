@@ -345,7 +345,7 @@ export function formatJudges(rows: readonly JudgeStats[], total?: Stats): string
       cell(rate(o.allow, judged), 8),
       cell(rate(o.deny, judged), 7),
       ...(hasPrompted ? [cell(rate(prompted, judged), 9)] : []),
-      cell(rate(o.error + o.unavailable, judged), 7),
+      cell(rate(failedOf(o), judged), 7),
       ...latencyCells(latency),
     ].join(" ")
 

@@ -93,6 +93,11 @@ describe("seatbeltPattern", () => {
     expect(seatbeltPattern(glob("/a/x$/y^/*"))).toBe("^/a/x[$]/y[\\^]/[^/]*(/.*)?$")
   })
 
+  test("an insensitive pattern matches each letter in either case, and leaves other characters alone", () => {
+    expect(seatbeltPattern({ prefix: "/Work", rest: ["**", ".env"], insensitive: true })).toBe("^/[wW][oO][rR][kK]/([^/]+/)*[.][eE][nN][vV](/.*)?$")
+    expect(seatbeltPattern({ prefix: "/a", rest: ["id_*"], insensitive: false })).toBe("^/a/id_[^/]*(/.*)?$")
+  })
+
   test("a quote or a backslash in a name cannot end the string or an escape", () => {
     expect(seatbeltPattern({ prefix: '/a/"b"\\c', rest: ["*"], insensitive: false })).toBe('^/a/[\\"]b[\\"][\\\\]c/[^/]*(/.*)?$')
   })

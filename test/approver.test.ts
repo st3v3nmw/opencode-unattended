@@ -53,6 +53,16 @@ describe("approver", () => {
     expect(review.message).toBe(`That wipes the home directory. ${SUFFIX}`)
   })
 
+  test.each([
+    ["Needs approval:", "Needs approval."],
+    ["Needs approval...", "Needs approval..."],
+    ["Needs approval…", "Needs approval…"],
+    ["Deletes files (rm -rf)", "Deletes files (rm -rf)."],
+  ])("a reason of %p reaches the agent as %p", async (reason, shown) => {
+    const { approver } = setup({ verdict: "deny", reason })
+    expect((await approver.review("s", shell("git push"))).message).toBe(`${shown} ${SUFFIX}`)
+  })
+
   test("a deny without terminal punctuation gets a period before the follow-up", async () => {
     const { approver } = setup({ verdict: "deny", reason: "Needs approval" })
     expect((await approver.review("s", shell("git push"))).message).toBe(`Needs approval. ${SUFFIX}`)

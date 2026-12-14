@@ -1,4 +1,4 @@
-import { API_KEY_ENV, apiKeyFrom, hostOf, post, sleep } from "./http.ts"
+import { apiKeyFrom, hostOf, missingKey, post, sleep } from "./http.ts"
 import type { Judge, Judgement, Usage } from "./judge.ts"
 import { ATTEMPT_TIMEOUT_MS } from "./limits.ts"
 import { INSTRUCTIONS, requestState } from "./prompt.ts"
@@ -50,12 +50,7 @@ export function createDecisionJudge(partial: Pick<DecisionOptions, "model" | "ba
   return {
     id: options.model,
     provider: hostOf(options.baseURL),
-    check() {
-      if (options.requireKey && !options.env[API_KEY_ENV]?.trim()) {
-        return `${API_KEY_ENV} is not set, and ${hostOf(options.baseURL) ?? "the judge"} needs an API key; reviews will fail until it is set`
-      }
-      return undefined
-    },
+    check: () => missingKey(options.env, options.requireKey, options.baseURL),
     async decide(request, context, signal): Promise<Judgement> {
       const apiKey = apiKeyFrom(options.env, options.requireKey, options.baseURL)
       const body = (await post({

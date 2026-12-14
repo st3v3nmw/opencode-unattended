@@ -18,6 +18,12 @@ export function apiKeyFrom(env: Record<string, string | undefined>, required: bo
   return key || undefined
 }
 
+/** What to tell the user at startup when the judge needs a key and none is set. */
+export function missingKey(env: Record<string, string | undefined>, required: boolean, baseURL: string): string | undefined {
+  if (!required || env[API_KEY_ENV]?.trim()) return undefined
+  return `${API_KEY_ENV} is not set, and ${hostOf(baseURL) ?? "the judge"} needs an API key; reviews will fail until it is set`
+}
+
 /** Failures worth another try: the service is limited or struggling, not the request being wrong. */
 const transient = (status: number) => status === 429 || status >= 500
 
@@ -64,6 +70,16 @@ export function nextWait(attempt: number, remainingMs: number, retryAfterMs?: nu
   return Math.min(Math.max(wait, FIRST_WAIT_MS), remainingMs)
 }
 
+const lastWarned = new WeakMap<object, number>()
+
+/** Reviews that run side by side meet one outage together, so the warning is given once per retry window, not once per review. */
+function recentlyWarned(warn: object, now: number, windowMs: number): boolean {
+  const before = lastWarned.get(warn)
+  if (before !== undefined && now - before < windowMs) return true
+  lastWarned.set(warn, now)
+  return false
+}
+
 /** Retries a limited or struggling service until `retryForMs` has passed, and returns the JSON of the first good reply. The last attempt starts a full timeout before then. Reading the reply is part of the attempt, so a connection that drops halfway is tried again. Rejects with JudgeUnavailable once the time is spent, and with a plain error for a reply that is no use however often it is asked for. */
 export async function post(options: PostOptions): Promise<unknown> {
   const { signal } = options
@@ -104,9 +120,10 @@ export async function post(options: PostOptions): Promise<unknown> {
     if (wait === undefined) {
       throw new JudgeUnavailable(retryAfter !== undefined ? `${failure} (retry after ${Math.ceil(retryAfter / 1000)}s)` : failure)
     }
-    if (attempt === 0) {
-      const budget = retryForMs >= 60_000 ? `${Math.ceil(retryForMs / 60_000)}m` : `${Math.ceil(retryForMs / 1000)}s`
-      options.warn?.(`opencode-unattended: ${failure}; retrying for up to ${budget} (next try in ${Math.ceil(wait / 1000)}s)`)
+    if (attempt === 0 && options.warn && !recentlyWarned(options.warn, options.now(), retryForMs)) {
+      const seconds = Math.round(retryForMs / 1000)
+      const budget = seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60}m` : `${seconds}s`
+      options.warn(`opencode-unattended: ${failure}; retrying for up to ${budget} (next try in ${Math.ceil(wait / 1000)}s)`)
     }
     await options.sleep(wait, signal)
   }

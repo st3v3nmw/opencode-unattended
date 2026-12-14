@@ -429,6 +429,26 @@ describe("retries", () => {
     expect(warnings[0]).toContain("judge HTTP 503; retrying")
   })
 
+  test("reviews that meet the same outage together share one warning", async () => {
+    const warnings: string[] = []
+    const warn = (m: string) => warnings.push(m)
+    const first = run([limited(undefined, 503), allow()], { warn })
+    const second = run([limited(undefined, 503), allow()], { warn })
+    await Promise.all([first.result, second.result])
+    expect(warnings).toHaveLength(1)
+  })
+
+  test.each([
+    [90_000, "90s"],
+    [120_000, "2m"],
+    [150_000, "150s"],
+  ])("the retry budget of %ims is told as %s", async (retryForMs, text) => {
+    const warnings: string[] = []
+    const { result } = run([limited(undefined, 503), allow()], { warn: (m) => warnings.push(m), retryForMs })
+    await result
+    expect(warnings[0]).toContain(`retrying for up to ${text} `)
+  })
+
   test("aborting during a request is not retried", async () => {
     const controller = new AbortController()
     const calls: number[] = []

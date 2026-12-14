@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { PatternError, expand, seatbeltPattern, type Walk } from "./paths.ts"
 import { levelOf, within, type Entry } from "./policy.ts"
@@ -12,9 +12,9 @@ const SBPL_QUOTE = (text: string) => `"${text.replace(/\\/g, "\\\\").replace(/"/
 function ancestors(entries: readonly Entry[]): string[] {
   const denied = entries.filter((entry) => entry.level === "deny" && !entry.glob)
   const dirs = new Set<string>()
-  for (const { path, glob } of entries) {
+  for (const { path, glob, insensitive } of entries) {
     for (let dir = dirname(glob ? glob.prefix : path); dir !== "/" && dir !== "."; dir = dirname(dir)) {
-      if (denied.some((entry) => within(dir, entry.path))) dirs.add(dir)
+      if (denied.some((entry) => within(dir, entry.path, Boolean(entry.insensitive || insensitive || glob?.insensitive)))) dirs.add(dir)
     }
   }
   const rules = [...dirs].sort().map((dir) => `(allow file-read-metadata (literal ${SBPL_QUOTE(dir)}))`)
@@ -251,6 +251,19 @@ export function createSandbox({ entries, dir, platform = process.platform, drop 
       }
     })
 
+  /** Bubblewrap protects where a link leads, not the link, so in a writable directory the link can be removed and a real file or directory put in its place. */
+  const linkGaps = (mounted: readonly Entry[]) => {
+    for (const { path, level } of mounted) {
+      const key = `link:${path}`
+      let link = false
+      try {
+        link = level === "read-only" && !within(path, "/dev") && lstatSync(path).isSymbolicLink() && levelOf(dirname(path), entries) === "read-write"
+      } catch {}
+      if (link) gaps.set(key, `${path} is a symbolic link, so what it points to is protected but the link can still be replaced`)
+      else gaps.delete(key)
+    }
+  }
+
   const script = (shell: string, names: readonly string[]): string => {
     if (platform === "darwin") {
       const profile = seatbeltProfile(entries, held(), network)
@@ -259,7 +272,9 @@ export function createSandbox({ entries, dir, platform = process.platform, drop 
     }
     if (platform === "linux") {
       if (network === "loopback") throw new PatternError('sandbox.network "loopback" is not available on Linux', 'Set sandbox.network to "deny" to cut off the network, or "allow" to leave it open.')
-      return bwrapScript(shell, withHolders(listed(), entries), names, network)
+      const mounted = listed()
+      linkGaps(mounted)
+      return bwrapScript(shell, withHolders(mounted, entries), names, network)
     }
     throw new Error(`the sandbox supports macOS and Linux, not ${platform}`)
   }
