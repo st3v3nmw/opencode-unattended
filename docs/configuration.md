@@ -22,7 +22,9 @@ Unknown keys under top-level `options`, `judge`, `judge.promptCache`, `auditLog`
         },
         "sandbox": {
           "enabled": true,
-          "network": "allow",
+          "network": {
+            "allow": ["proxy.golang.org", "sum.golang.org", "*.github.com"]
+          },
           "filesystem": {
             "~/.aws": "deny",
             "${project}/.env": "read-write"
@@ -32,6 +34,7 @@ Unknown keys under top-level `options`, `judge`, `judge.promptCache`, `auditLog`
         "projects": {
           "~/work/deploy-tools": {
             "sandbox": {
+              "network": "deny",
               "filesystem": { "~/.kube/config": "read-only" },
               "env": ["!DEPLOY_TOKEN"]
             }

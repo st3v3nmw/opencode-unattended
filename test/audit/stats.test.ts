@@ -133,14 +133,14 @@ describe("stats", () => {
       expect(table(rendered)[0]).toMatchObject({ label: "m", JUDGED: "5", ALLOWED: "20.0%", DENIED: "40.0%", FAILED: "40.0%" })
     })
 
-    test("the action table shows SANDBOX when sandbox refusals exist, hides PROMPTED when zero, and reports sandboxed shell runs", () => {
+    test("the action table shows SANDBOX when sandbox refusals exist and hides PROMPTED when zero", () => {
       const withSandboxed = [...now, config("shell", "allow", { sandboxed: true }), judged("allow", 50, { sandboxed: true })]
       const rendered = formatActions(summarize(withSandboxed).byAction)
       expect(rendered).toContain("SANDBOX")
       expect(rendered).not.toContain("PROMPTED")
       expect(rendered).toContain("% handled by")
       expect(rendered).toContain("% outcome")
-      expect(rendered).toContain("sandboxed shell commands: 2/4 allowed (50.0%)")
+      expect(rendered).not.toContain("sandboxed shell commands")
     })
 
     test("the monthly table includes FAILED and hides PROMPTED when zero", () => {

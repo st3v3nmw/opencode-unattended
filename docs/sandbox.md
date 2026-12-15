@@ -117,10 +117,13 @@ Variables dropped at startup (names and reasons only, never values) appear in `o
 | Value | Behavior | Platform |
 | --- | --- | --- |
 | `"allow"` (default) | Normal network access | macOS, Linux |
-| `"deny"` | Blocks all network access and Unix sockets (such as `docker.sock`) | macOS, Linux |
-| `"loopback"` | Allows only localhost/loopback addresses | macOS only |
+| `"deny"` | Blocks all network access and Unix sockets (such as `docker.sock`), plus `webfetch`, `websearch`, and `execute` | macOS, Linux |
+| `"loopback"` | Allows only localhost/loopback addresses (and loopback `webfetch`) | macOS only |
+| `{ "allow": ["host", "*.domain"], "webfetch": false, "websearch": false }` | Keeps OS network isolation (`bwrap --unshare-net` on Linux, Seatbelt `(deny network*)` on macOS) and routes HTTP/HTTPS (`HTTP_PROXY`/`HTTPS_PROXY`) and arbitrary TCP (`ALL_PROXY=socks5h://` plus `GIT_SSH_COMMAND` when any `:22` host is allowlisted) through a host-side filtering HTTP/CONNECT + SOCKS5 proxy, blocking private/loopback/metadata IPs, DNS rebinding, non-allowlisted `webfetch` URLs/redirects (unless `webfetch: true`, which still enforces SSRF/private-IP and redirect checks while letting OpenCode permissions/judge govern public URLs), `websearch` (unless `websearch: true`), and `execute` | macOS, Linux |
 
-Setting `"loopback"` on Linux fails the sandbox probe at startup with a message advising `"deny"` or `"allow"`, because `bubblewrap` unshares either the entire network namespace or none of it.
+Setting `"loopback"` on Linux fails the sandbox probe at startup with a message advising `"deny"`, `"allow"`, or an allowlist object, because `bubblewrap` unshares either the entire network namespace or none of it.
+
+Under an allowlist on Linux, the host proxy listens on a `0600` Unix domain socket under `<dataDir>/sandbox/` bind-mounted into `bwrap --unshare-net`, and a small in-sandbox bridge forwards private `127.0.0.1` `HTTP_PROXY`/`HTTPS_PROXY` connections over that socket. On macOS, the proxy listens on an ephemeral `127.0.0.1` port and the Seatbelt profile allows outbound traffic only to that exact port. Per-project overrides under `projects[dir].sandbox.network` replace the global setting for that directory.
 
 ## File-tool guard and `grep` with `.env` files
 

@@ -41,6 +41,8 @@ export default Plugin.define({
       ? await startSandbox(ctx as never, settings, {
           refused: (tool, hit, sessionID) =>
             audit?.({ time: Date.now(), sessionID, action: tool, resources: [hit], effect: "deny", by: "sandbox" }),
+          onNetwork: ({ effect, host, port, reason }) =>
+            audit?.({ time: Date.now(), sessionID: "", action: "network", resources: [`${host}:${port}`], effect, by: "sandbox", ...(reason ? { why: reason } : {}) }),
         })
       : undefined
     sandboxed = sandbox?.active ?? false

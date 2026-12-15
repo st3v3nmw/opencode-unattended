@@ -28,8 +28,7 @@ opencode-unattended stats [options]
 
 ### Reading the output
 
-- **Header line**: shows the active UTC date range and any `--project` filter.
-- **Action table**: splits percentages into two groups. `% handled by` (`CONFIG`, `JUDGED`, plus `SANDBOX` when the file-tool guard refused at least one call) sums to 100%. `% outcome` shows `DENIED` (and legacy `PROMPTED` only if older audit entries exist). When shell commands ran inside the sandbox, a summary line underneath reports how many allowed shell commands were sandboxed.
+- **Action table**: splits percentages into two groups. `% handled by` (`CONFIG`, `JUDGED`, plus `SANDBOX` when the file-tool guard refused at least one call) sums to 100%. `% outcome` shows `DENIED` (and legacy `PROMPTED` only if older audit entries exist).
 - **Model table**: groups reviewed requests by provider host and model ID, showing `ALLOWED`, `DENIED`, `FAILED` (`error` + `unavailable`), and `P50`/`P95` latencies.
 - **Monthly table**: tracks request volume, judge share, `ALLOWED`, `DENIED`, `FAILED`, and latencies per UTC month.
 

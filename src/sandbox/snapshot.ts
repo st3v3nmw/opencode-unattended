@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "nod
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { Dropped } from "./env.ts"
+import { formatNetwork, type Network } from "./network.ts"
 import type { Entry } from "./policy.ts"
 
 /** What the sandbox is doing for one project, written at start so the command line can show it. */
@@ -15,7 +16,7 @@ export interface Snapshot {
   /** The variables commands do not get. Names only. */
   env?: Dropped[]
   /** Set unless the network is open. */
-  network?: string
+  network?: Network
   entries: Entry[]
 }
 
@@ -72,7 +73,7 @@ export function formatPolicy(snapshots: readonly Snapshot[], home = homedir()): 
         `${shorten(project, home)}: sandbox ${state}${updated}`,
         ...rows,
         ...gaps.map((gap) => `  gap: ${gap}`),
-        `  network: ${network ?? "allow"}`,
+        `  network: ${formatNetwork(network)}`,
         ...envLines,
       ].join("\n")
     })

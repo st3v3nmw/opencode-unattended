@@ -68,12 +68,10 @@ Every decision (from your config, the reviewer, the plugin, or the sandbox) is w
 
 ### `stats`
 
-Summarizes how requests were handled, denial and failure rates, model latency, monthly trends, and how many allowed shell commands ran inside the sandbox:
+Summarizes how requests were handled, denial and failure rates, model latency, and monthly trends:
 
 ```
 $ opencode-unattended stats --since 30d
-2026-11-14 to 2026-12-14
-
                                         % handled by              % outcome
 ACTION                  REQUESTS          CONFIG         JUDGED      DENIED
 shell                       1811           75.4%          24.6%        0.8%
@@ -82,7 +80,6 @@ edit                         392           99.0%           1.0%        0.0%
 read                         220          100.0%           0.0%        0.0%
 webfetch                      65            6.2%          93.8%        0.0%
 TOTAL                       3812    86.3% (3289)    13.7% (523)    0.4% (14)
-sandboxed shell commands: 1796/1796 allowed (100.0%)
 
                                           % of judged
 MODEL                         JUDGED  ALLOWED  DENIED  FAILED     P50     P95

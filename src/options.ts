@@ -2,7 +2,7 @@ import { DEFAULT_DATA_DIR } from "./audit/audit.ts"
 import type { JudgeOptions } from "./judge/judge.ts"
 import { LEVELS, type Files } from "./sandbox/policy.ts"
 import { ENTRY } from "./sandbox/env.ts"
-import { NETWORKS, type Network } from "./sandbox/wrapper.ts"
+import { NETWORKS, parseAllowRule, type Network } from "./sandbox/network.ts"
 import { dirs, expandPath, unknownVariables } from "./sandbox/paths.ts"
 
 export interface Settings {
@@ -19,7 +19,7 @@ export interface Settings {
     env: string[]
     network: Network
   }
-  projects: Record<string, { filesystem: Files; env: string[] }>
+  projects: Record<string, { filesystem: Files; env: string[]; network?: Network }>
 }
 
 type Raw = Readonly<Record<string, unknown>>
@@ -76,10 +76,30 @@ function parseSandbox(raw: unknown): Settings["sandbox"] {
   }
 }
 
-function network(value: unknown): Network {
+function network(value: unknown, name = "sandbox.network"): Network {
   if (value === undefined) return "allow"
-  if (!NETWORKS.includes(value as Network)) throw new Error(`sandbox.network must be one of ${NETWORKS.join(", ")}`)
-  return value as Network
+  if (typeof value === "string") {
+    if (!NETWORKS.includes(value as (typeof NETWORKS)[number])) {
+      throw new Error(`${name} must be one of ${NETWORKS.join(", ")}, or an object such as { "allow": ["proxy.golang.org"] }`)
+    }
+    return value as Network
+  }
+  if (!isRecord(value)) {
+    throw new Error(`${name} must be one of ${NETWORKS.join(", ")}, or an object such as { "allow": ["proxy.golang.org"] }`)
+  }
+  only(value, name, ["allow", "webfetch", "websearch"])
+  if (!Array.isArray(value.allow)) {
+    throw new Error(`${name}.allow must be a list of hostnames such as ["proxy.golang.org", "*.github.com"]`)
+  }
+  const allow: string[] = []
+  for (const entry of value.allow) {
+    if (typeof entry !== "string") throw new Error(`${name}.allow entries must be strings`)
+    const rule = parseAllowRule(entry)
+    allow.push(rule.raw)
+  }
+  const webfetch = value.webfetch !== undefined ? flag(value.webfetch, `${name}.webfetch`) : undefined
+  const websearch = value.websearch !== undefined ? flag(value.websearch, `${name}.websearch`) : undefined
+  return { allow, ...(webfetch !== undefined ? { webfetch } : {}), ...(websearch !== undefined ? { websearch } : {}) }
 }
 
 function envEntries(value: unknown, name = "sandbox.env"): string[] {
@@ -104,9 +124,14 @@ function parseProjects(raw: unknown): Settings["projects"] {
     if (/[*?]/.test(directory)) throw new Error(`${name} names a directory, so it cannot hold * or ?`)
     if (directory.includes("${project}")) throw new Error(`${name} cannot use \${project}, which is what picks the project`)
     if (entry.sandbox !== undefined && !isRecord(entry.sandbox)) throw new Error(`${name}.sandbox must be an object with filesystem`)
-    only(entry.sandbox ?? {}, `${name}.sandbox`, ["filesystem", "env"], RENAMED)
+    only(entry.sandbox ?? {}, `${name}.sandbox`, ["filesystem", "env", "network"], RENAMED)
     const sandbox = entry.sandbox as Raw | undefined
-    projects[directory] = { filesystem: filesystem(sandbox?.filesystem, `${name}.sandbox.filesystem`), env: envEntries(sandbox?.env, `${name}.sandbox.env`) }
+    const net = sandbox?.network !== undefined ? network(sandbox.network, `${name}.sandbox.network`) : undefined
+    projects[directory] = {
+      filesystem: filesystem(sandbox?.filesystem, `${name}.sandbox.filesystem`),
+      env: envEntries(sandbox?.env, `${name}.sandbox.env`),
+      ...(net !== undefined ? { network: net } : {}),
+    }
   }
   return projects
 }

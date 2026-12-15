@@ -231,12 +231,6 @@ export function formatActions(rows: readonly ActionStats[], limit = 8): string {
   const groups = " ".repeat(name + 2 + widths[0]!) + span("% handled by", handlerWidth) + span("% outcome", outcomeWidth)
 
   const lines = [groups.trimEnd(), row("ACTION", headers), ...shown.map((a, i) => row(a.action, body[i]!))]
-  const totalSandboxed = rows.reduce((sum, r) => sum + r.sandboxed, 0)
-  if (totalSandboxed > 0) {
-    const shell = rows.find((r) => r.action === "shell")
-    const allowedShell = shell ? shell.seen - shell.denied - shell.asked : totalSandboxed
-    lines.push(`sandboxed shell commands: ${totalSandboxed}/${allowedShell} allowed (${rate(totalSandboxed, allowedShell)})`)
-  }
   return lines.join("\n")
 }
 

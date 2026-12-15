@@ -45,7 +45,7 @@ describe("the command line", () => {
     expect(inverted.err).toContain("--since must be earlier than --until")
   })
 
-  test("stats --top respects --limit and prints the active window", () => {
+  test("stats --top respects --limit and prints --project without a date range header", () => {
     const dir = scratch()
     const write = createWriter(dir)
     const now = Date.now()
@@ -54,7 +54,8 @@ describe("the command line", () => {
     }
     const result = run(["stats", "--data-dir", dir, "--top", "deny", "--limit", "2", "--project", "api"])
     expect(result.code).toBe(0)
-    expect(result.out).toContain("project: api")
+    expect(result.out).toStartWith("project: api\n")
+    expect(result.out).not.toMatch(/\d{4}-\d{2}-\d{2} to \d{4}-\d{2}-\d{2}/)
     const topLines = result.out.split("top deny:\n")[1]!.trim().split("\n")
     expect(topLines).toHaveLength(2)
   })

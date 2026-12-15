@@ -40,12 +40,11 @@ try {
   const judges = byJudge(entries, limit)
   const topLimit = rawLimit !== undefined ? (limit === 0 ? Infinity : limit) : 10
   const ranked = kind ? top(entries, kind, topLimit) : undefined
-  const range = `${new Date(since).toISOString().slice(0, 10)} to ${new Date(until).toISOString().slice(0, 10)}`
 
   if (entries.length === 0) {
-    console.log(`no audit entries in ${dir} for ${range}${project ? ` matching project "${project}"` : ""}`)
+    console.log(`no audit entries in ${dir}${project ? ` matching project "${project}"` : ""}`)
   } else {
-    const out = [`${range}${project ? `  project: ${project}` : ""}`, "", formatActions(stats.byAction, limit)]
+    const out = [...(project ? [`project: ${project}`, ""] : []), formatActions(stats.byAction, limit)]
     if (judges.length > 0) out.push("", formatJudges(judges, summarize(entries.filter((e) => e.judge !== undefined))))
     out.push("", formatMonthly(months, stats))
     if (ranked) out.push("", `top ${kind}:`, ...(ranked.length ? ranked.map((r) => `  ${String(r.count).padStart(4)}  ${r.label}`) : ["  none"]))

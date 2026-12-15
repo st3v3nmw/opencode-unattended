@@ -1,4 +1,6 @@
 import { statSync } from "node:fs"
+import { isIP } from "node:net"
+import { compileAllowlist, defaultLookup, isAllowlist, isLoopbackHost, isPrivateIP, matchHost, normalizeHost, resolvePublicHost, type AllowRule, type HostLookup, type Network } from "./network.ts"
 import { PatternError, expand, type Glob, plainPath, type Dirs } from "./paths.ts"
 import { canonical, holdsDenied, levelOf, type Entry } from "./policy.ts"
 
@@ -142,4 +144,128 @@ export function guard(editor: Editor, entries: readonly Entry[], where: Dirs, re
     })
   }
   return missing
+}
+
+export type FetchLike = (url: string, init: { method: string; redirect: "manual"; signal: AbortSignal }) => Promise<{ status: number; headers: { get(name: string): string | null } }>
+
+export interface NetworkGuardOptions {
+  lookup?: HostLookup
+  probeFetch?: FetchLike
+}
+
+const MAX_REDIRECT_HOPS = 5
+
+async function validateSingleUrl(raw: string, network: Network, rules: readonly AllowRule[], lookup: HostLookup): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return { ok: false, reason: `"${raw}" is not a valid URL` }
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { ok: false, reason: `scheme "${url.protocol}" is not allowed by the sandbox` }
+  }
+  const host = normalizeHost(url.hostname)
+  if (!host) return { ok: false, reason: `URL "${raw}" has no host` }
+  const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80
+
+  if (network === "deny") {
+    return { ok: false, reason: "network access is disabled by the sandbox" }
+  }
+  if (network === "loopback") {
+    if (!isLoopbackHost(host)) return { ok: false, reason: `${host} is outside loopback network policy` }
+    return { ok: true, url }
+  }
+  if (isAllowlist(network)) {
+    if (!network.webfetch && !matchHost(host, port, rules)) {
+      return { ok: false, reason: `${host}:${port} is not in the sandbox network allowlist` }
+    }
+    if (network.webfetch && isIP(host) !== 0 && isPrivateIP(host)) {
+      return { ok: false, reason: `${host} is a private address` }
+    }
+    const resolved = await resolvePublicHost(host, lookup)
+    if (!resolved.ok && resolved.kind === "private") {
+      return { ok: false, reason: resolved.reason }
+    }
+  }
+  return { ok: true, url }
+}
+
+/** Validates a `webfetch` URL against `network`, following `3xx` redirects on `HEAD` to block open-redirect escapes. */
+export async function checkWebfetchUrl(
+  raw: string,
+  network: Network,
+  { lookup = defaultLookup, probeFetch }: NetworkGuardOptions = {},
+): Promise<string | undefined> {
+  if (network === "allow") return undefined
+  const rules = isAllowlist(network) ? compileAllowlist(network.allow) : []
+  let current = raw
+  const doFetch: FetchLike = probeFetch ?? ((url, init) => fetch(url, init))
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const check = await validateSingleUrl(current, network, rules, lookup)
+    if (!check.ok) return check.reason
+    if (hop === MAX_REDIRECT_HOPS) return undefined
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 5_000)
+      try {
+        const res = await doFetch(check.url.toString(), { method: "HEAD", redirect: "manual", signal: controller.signal })
+        if (res.status < 300 || res.status >= 400) return undefined
+        const location = res.headers.get("location")
+        if (!location) return undefined
+        current = new URL(location, check.url).toString()
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/** Guards OpenCode's in-process network tools (`webfetch`, `websearch`, `execute`) against `sandbox.network`. */
+export function guardNetwork(editor: Editor, network: Network, refused?: Refused, broken?: string, options?: NetworkGuardOptions): void {
+  if (network === "allow" && broken === undefined) return
+
+  if (editor.get("webfetch")) {
+    editor.update("webfetch", (tool) => {
+      const run = tool.execute
+      tool.execute = async (input, context) => {
+        if (broken !== undefined) throw new Error(broken)
+        const raw = typeof input === "object" && input !== null && typeof (input as { url?: unknown }).url === "string" ? (input as { url: string }).url : ""
+        const reason = await checkWebfetchUrl(raw, network, options)
+        if (reason !== undefined) {
+          refused?.("webfetch", raw || "(empty)", String(context?.sessionID ?? ""))
+          throw new Error(`webfetch blocked (${reason}). Do not reach this URL another way. If it is essential, stop and tell the user what you need and why.`)
+        }
+        return run(input, context)
+      }
+    })
+  }
+
+  const allowWebsearch = network === "allow" || (isAllowlist(network) && network.websearch === true)
+  if (!allowWebsearch && editor.get("websearch")) {
+    editor.update("websearch", (tool) => {
+      const run = tool.execute
+      tool.execute = async (input, context) => {
+        if (broken !== undefined) throw new Error(broken)
+        const query = typeof input === "object" && input !== null && typeof (input as { query?: unknown }).query === "string" ? (input as { query: string }).query : ""
+        refused?.("websearch", query || "(empty)", String(context?.sessionID ?? ""))
+        throw new Error("websearch is blocked by the sandbox network policy. Do not search the web another way. If it is essential, stop and tell the user what you need and why.")
+      }
+    })
+  }
+
+  if (editor.get("execute")) {
+    editor.update("execute", (tool) => {
+      const run = tool.execute
+      tool.execute = async (input, context) => {
+        if (broken !== undefined) throw new Error(broken)
+        refused?.("execute", "network", String(context?.sessionID ?? ""))
+        throw new Error("execute is disabled while the sandbox restricts network access because it runs JavaScript with host fetch. Use dedicated tools instead, or stop and tell the user what you need and why.")
+      }
+    })
+  }
 }

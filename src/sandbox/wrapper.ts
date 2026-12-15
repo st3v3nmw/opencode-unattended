@@ -2,8 +2,11 @@ import { spawnSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { hasSshRule, isAllowlist, NETWORKS, PROXY_BRIDGE_SCRIPT, type Network, type ProxyEndpoint } from "./network.ts"
 import { PatternError, expand, seatbeltPattern, type Walk } from "./paths.ts"
-import { levelOf, within, type Entry } from "./policy.ts"
+import { canonical, levelOf, within, type Entry } from "./policy.ts"
+
+export { NETWORKS, type Network }
 
 const POSIX_QUOTE = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`
 const SBPL_QUOTE = (text: string) => `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
@@ -22,23 +25,41 @@ function ancestors(entries: readonly Entry[]): string[] {
   return denied.some((entry) => entry.path === "/") ? [...rules, `(allow file-read-data (literal "/"))`, `(allow file-read-metadata (literal "/") (regex #"^/[^/]+$"))`] : rules
 }
 
-/** `deny` cuts off all network and unix sockets. `loopback` leaves this machine's own addresses, on macOS only: on Linux bubblewrap shares the whole network or none of it. */
-export const NETWORKS = ["allow", "deny", "loopback"] as const
-export type Network = (typeof NETWORKS)[number]
+const networkRules = (network: Network, proxyPort?: number): string[] => {
+  if (network === "allow") return []
+  if (network === "loopback") {
+    return ["(deny network*)", `(allow network-outbound (remote ip "localhost:*"))`, `(allow network-bind (local ip "localhost:*"))`, `(allow network-inbound (local ip "localhost:*"))`]
+  }
+  if (isAllowlist(network) && proxyPort !== undefined) {
+    return ["(deny network*)", `(allow network-outbound (remote ip "localhost:${proxyPort}"))`]
+  }
+  return ["(deny network*)"]
+}
 
-const networkRules = (network: Network): string[] =>
-  network === "allow"
-    ? []
-    : [
-        "(deny network*)",
-        ...(network === "loopback" ? [`(allow network-outbound (remote ip "localhost:*"))`, `(allow network-bind (local ip "localhost:*"))`, `(allow network-inbound (local ip "localhost:*"))`] : []),
-      ]
+const proxyEnvVars = (port: number, gitSshCommand?: string): [string, string][] => {
+  const httpUrl = `http://127.0.0.1:${port}`
+  const socksUrl = `socks5h://127.0.0.1:${port}`
+  return [
+    ["HTTP_PROXY", httpUrl],
+    ["HTTPS_PROXY", httpUrl],
+    ["http_proxy", httpUrl],
+    ["https_proxy", httpUrl],
+    ["ALL_PROXY", socksUrl],
+    ["all_proxy", socksUrl],
+    ["NO_PROXY", "localhost,127.0.0.1,::1"],
+    ["no_proxy", "localhost,127.0.0.1,::1"],
+    ...(gitSshCommand ? ([["GIT_SSH_COMMAND", gitSshCommand]] as [string, string][]) : []),
+  ]
+}
 
-/** The command's start, which takes the named variables out of its environment. */
-const unset = (names: readonly string[]) => (names.length ? `/usr/bin/env ${names.map((name) => `-u ${POSIX_QUOTE(name)}`).join(" ")} ` : "")
+/** The command's start, which takes the named variables out of its environment and optionally sets extra ones. */
+const envPrefix = (drop: readonly string[], set: readonly [string, string][] = []) => {
+  const args = [...drop.map((name) => `-u ${POSIX_QUOTE(name)}`), ...set.map(([k, v]) => `${k}=${POSIX_QUOTE(v)}`)]
+  return args.length ? `/usr/bin/env ${args.join(" ")} ` : ""
+}
 
 /** Everything is allowed, then each entry narrows its path. The last matching rule wins, so entries come least specific first. */
-export function seatbeltProfile(entries: readonly Entry[], held: readonly string[] = [], network: Network = "allow"): string {
+export function seatbeltProfile(entries: readonly Entry[], held: readonly string[] = [], network: Network = "allow", proxyPort?: number): string {
   const rules = entries.flatMap(({ path, level, glob }) => {
     const where = glob ? `(regex #"${seatbeltPattern(glob)}")` : `(subpath ${SBPL_QUOTE(path)})`
     if (level === "deny") return [`(deny file-read* file-write* file-link ${where})`]
@@ -46,7 +67,7 @@ export function seatbeltProfile(entries: readonly Entry[], held: readonly string
     return [`(allow file-read* file-write* file-link ${where})`]
   })
   const kept = held.length ? [`(deny file-write-unlink ${held.map((dir) => `(literal ${SBPL_QUOTE(dir)})`).join(" ")})`] : []
-  return ["(version 1)", "(allow default)", ...rules, ...ancestors(entries), ...kept, ...networkRules(network), ""].join("\n")
+  return ["(version 1)", "(allow default)", ...rules, ...ancestors(entries), ...kept, ...networkRules(network, proxyPort), ""].join("\n")
 }
 
 /** Directories whose move or deletion would carry a protected path out of reach of its entry. `matched` says what a pattern matches now, and a match that a more specific entry opens is no reason to hold its directory. */
@@ -96,13 +117,21 @@ export function withHolders(listed: readonly Entry[], policy: readonly Entry[]):
 /** Devices that bubblewrap's `--dev /dev` already mounts with a private devpts, shm, and standard stream links. */
 const BWRAP_DEV = new Set(["/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm", "/dev/urandom", "/dev/random"])
 
+export interface ProxyBridge {
+  runtime: string
+  script: string
+  socketPath: string
+  bunBeBun?: boolean
+  ssh?: boolean
+}
+
 /**
  * Runs the shell in bubblewrap. Each option goes in front of the last, so entries are written deepest first. Paths that don't exist are skipped.
  * When `/` is denied the root starts empty with a private `--dev /dev` and only what the entries open is bound into it.
  * A path that is a symbolic link inside an already-mounted parent is mounted where it leads, since bubblewrap cannot mount over a link whose target is not yet in the new root.
  * A command gets its own process IDs and a /proc of its own, so it cannot see or read the environment of OpenCode or anything else of yours.
  */
-export function bwrapScript(shell: string, entries: readonly Entry[], drop: readonly string[] = [], network: Network = "allow"): string {
+export function bwrapScript(shell: string, entries: readonly Entry[], drop: readonly string[] = [], network: Network = "allow", bridge?: ProxyBridge): string {
   const empty = entries[0]?.path === "/" && entries[0].level === "deny"
   const used = empty ? entries.slice(1) : entries
   const visible = (at: number, path: string): boolean => {
@@ -130,8 +159,22 @@ export function bwrapScript(shell: string, entries: readonly Entry[], drop: read
       if (visible(at, path)) return [`if [ -L ${p} ]; then t=$(readlink -f ${p} 2>/dev/null); ${mount('"$t"')}; else ${mount(p)}; fi`]
       return [mount(p)]
     })
-  const dev = empty ? [`set -- --dev /dev "$@"`] : []
-  return ["#!/bin/sh", `set -- -- ${POSIX_QUOTE(shell)} "$@"`, ...mounts, ...dev, `exec ${unset(drop)}bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent ${network === "deny" ? "--unshare-net " : ""}--unshare-pid --proc /proc "$@"`, ""].join("\n")
+  const dev = empty ? [`if [ -S /dev/log ]; then set -- --ro-bind /dev/log /dev/log "$@"; fi`, `set -- --dev /dev "$@"`] : []
+  const unshareNet = network === "deny" || isAllowlist(network)
+  const useBridge = isAllowlist(network) && bridge !== undefined
+  const command = useBridge
+    ? `set -- -- /usr/bin/env ${bridge.bunBeBun ? "BUN_BE_BUN=1 " : ""}${POSIX_QUOTE(bridge.runtime)} ${POSIX_QUOTE(bridge.script)} ${bridge.ssh ? "--ssh " : ""}${POSIX_QUOTE(bridge.socketPath)} ${POSIX_QUOTE(shell)} "$@"`
+    : `set -- -- ${POSIX_QUOTE(shell)} "$@"`
+  // Highest-precedence mounts (appended closest to `--` on the bwrap command line): the proxy socket
+  // must stay writable even under read-only `${plugin}`, and the bridge runtime/script stay readable.
+  const bridgeMounts = useBridge
+    ? [
+        `if [ -e ${POSIX_QUOTE(bridge.socketPath)} ]; then set -- --bind ${POSIX_QUOTE(bridge.socketPath)} ${POSIX_QUOTE(bridge.socketPath)} "$@"; fi`,
+        `if [ -e ${POSIX_QUOTE(bridge.script)} ]; then set -- --ro-bind ${POSIX_QUOTE(bridge.script)} ${POSIX_QUOTE(bridge.script)} "$@"; fi`,
+        `if [ -e ${POSIX_QUOTE(bridge.runtime)} ]; then set -- --ro-bind ${POSIX_QUOTE(bridge.runtime)} ${POSIX_QUOTE(bridge.runtime)} "$@"; fi`,
+      ]
+    : []
+  return ["#!/bin/sh", command, ...bridgeMounts, ...mounts, ...dev, `exec ${envPrefix(drop)}bwrap ${empty ? "" : "--dev-bind / / "}--die-with-parent ${unshareNet ? "--unshare-net " : ""}--unshare-pid --proc /proc "$@"`, ""].join("\n")
 }
 
 export interface SandboxOptions {
@@ -141,6 +184,8 @@ export interface SandboxOptions {
   /** Variables the command does not inherit. */
   drop?: readonly string[]
   network?: Network
+  /** Active host-side filtering proxy endpoint when `network` is an allowlist. */
+  proxy?: ProxyEndpoint
   /** How patterns are listed on Linux, where the kernel cannot match them. */
   walk?: Walk
   now?: () => number
@@ -170,7 +215,7 @@ const STALE_MS = 30 * 24 * 60 * 60 * 1000
 function prune(dir: string, keep: string, now: number) {
   try {
     for (const name of readdirSync(dir)) {
-      if (!/^(?:shell-.*\.sh|profile-.*\.sb)$/.test(name) || name === keep) continue
+      if (!/^(?:shell-.*\.sh|profile-.*\.sb|proxy-bridge-.*\.mjs)$/.test(name) || name === keep) continue
       try {
         if (now - statSync(join(dir, name)).mtimeMs > STALE_MS) unlinkSync(join(dir, name))
       } catch {}
@@ -204,7 +249,7 @@ function put(dir: string, name: string, text: string, mode: number): string {
   return path
 }
 
-export function createSandbox({ entries, dir, platform = process.platform, drop = [], network = "allow", walk, now = Date.now }: SandboxOptions): Sandbox {
+export function createSandbox({ entries, dir, platform = process.platform, drop = [], network = "allow", proxy, walk, now = Date.now }: SandboxOptions): Sandbox {
   const remembered = new Map<Entry, { at: number; keep: number; paths: string[] }>()
   const gaps = new Map<string, string>()
 
@@ -266,15 +311,35 @@ export function createSandbox({ entries, dir, platform = process.platform, drop 
 
   const script = (shell: string, names: readonly string[]): string => {
     if (platform === "darwin") {
-      const profile = seatbeltProfile(entries, held(), network)
+      const proxyPort = isAllowlist(network) && proxy?.kind === "tcp" ? proxy.port : undefined
+      const profile = seatbeltProfile(entries, held(), network, proxyPort)
       const path = put(dir, `profile-${hash(profile)}.sb`, profile, 0o600)
-      return `#!/bin/sh\nexec ${unset(names)}/usr/bin/sandbox-exec -f ${POSIX_QUOTE(path)} ${POSIX_QUOTE(shell)} "$@"\n`
+      let gitSshCommand: string | undefined
+      if (proxyPort !== undefined && hasSshRule(network)) {
+        const bridgePath = put(dir, `proxy-bridge-${hash(PROXY_BRIDGE_SCRIPT)}.mjs`, PROXY_BRIDGE_SCRIPT, 0o600)
+        const isBun = Boolean((process.versions as { bun?: string }).bun)
+        const rt = `${isBun ? "/usr/bin/env BUN_BE_BUN=1 " : ""}${POSIX_QUOTE(canonical(process.execPath))} ${POSIX_QUOTE(bridgePath)}`
+        gitSshCommand = `ssh -o ProxyCommand=${POSIX_QUOTE(`${rt} --connect 127.0.0.1:${proxyPort} %h %p`)}`
+      }
+      const setEnv = proxyPort !== undefined ? proxyEnvVars(proxyPort, gitSshCommand) : []
+      return `#!/bin/sh\nexec ${envPrefix(names, setEnv)}/usr/bin/sandbox-exec -f ${POSIX_QUOTE(path)} ${POSIX_QUOTE(shell)} "$@"\n`
     }
     if (platform === "linux") {
-      if (network === "loopback") throw new PatternError('sandbox.network "loopback" is not available on Linux', 'Set sandbox.network to "deny" to cut off the network, or "allow" to leave it open.')
+      if (network === "loopback") throw new PatternError('sandbox.network "loopback" is not available on Linux', 'Set sandbox.network to "deny" to cut off the network, "allow" to leave it open, or { "allow": [...] } for a host allowlist.')
       const mounted = listed()
       linkGaps(mounted)
-      return bwrapScript(shell, withHolders(mounted, entries), names, network)
+      let bridge: ProxyBridge | undefined
+      if (isAllowlist(network) && proxy?.kind === "unix") {
+        const bridgePath = put(dir, `proxy-bridge-${hash(PROXY_BRIDGE_SCRIPT)}.mjs`, PROXY_BRIDGE_SCRIPT, 0o600)
+        bridge = {
+          runtime: canonical(process.execPath),
+          script: bridgePath,
+          socketPath: proxy.socketPath,
+          bunBeBun: Boolean((process.versions as { bun?: string }).bun),
+          ssh: hasSshRule(network),
+        }
+      }
+      return bwrapScript(shell, withHolders(mounted, entries), names, network, bridge)
     }
     throw new Error(`the sandbox supports macOS and Linux, not ${platform}`)
   }

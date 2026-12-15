@@ -37,7 +37,7 @@ const DEVICES = {
 /** What programs need to start and run, none of it secret. */
 const SYSTEM = {
   darwin: ["/usr", "/bin", "/sbin", "/System", "/Library/Developer/CommandLineTools", "/Applications/Xcode.app", "/etc", "/Library/Preferences/com.apple.networkd.plist", "/private/var/select", "/private/var/db/timezone", "/opt/homebrew"],
-  other: ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/sys", "/snap", "/run/systemd/resolve", "/home/linuxbrew/.linuxbrew"],
+  other: ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/sys", "/snap", "/run/systemd/resolve", "/run/systemd/userdb", "/run/authd.sock", "/var/lib/sss/pipes", "/home/linuxbrew/.linuxbrew"],
 } as const
 
 export interface Surroundings {
