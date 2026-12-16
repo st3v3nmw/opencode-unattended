@@ -1,5 +1,7 @@
 # opencode-unattended
 
+> **This project is archived and will not be updated.** It continues as [`@st3v3nmw/opencode-sandbox`](https://github.com/st3v3nmw/opencode-sandbox), an OS sandbox for OpenCode that drops the permission judge: you allow what the agent may do, deny what must never run, and the sandbox is the boundary. To move over, follow [From opencode-unattended](https://github.com/st3v3nmw/opencode-sandbox/blob/main/docs/configuration.md#from-opencode-unattended). The npm package `opencode-unattended` is deprecated.
+
 Automated permission approval and optional OS sandboxing for OpenCode, so your agent keeps working while you are away.
 
 When a tool call matches an `ask` rule, OpenCode pauses and waits for you. Setting everything to `allow` removes the pause, but leaves nothing checked. This plugin adds two layers on top of your static permission rules: a second model (the reviewer) that judges every `ask` request against your conversation, and an optional OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) that limits what allowed commands and file tools can reach.
